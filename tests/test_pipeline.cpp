@@ -8,8 +8,8 @@ namespace {
 
 struct ChainOut {
     cv::Mat small, blurred, corners, next, status, err, H, inliers, Hinv, f1, f2, filled, ffmask, dil, notm, andm, orm;
-    cv::Point2d shift;
-    double response = 0;
+    cv::Point2d shift, shiftNoIpp;
+    double response = 0, responseNoIpp = 0;
     int area = 0;
     cv::Rect ffrect;
 };
@@ -41,7 +41,17 @@ ChainOut runCv(const cv::Mat& a, const cv::Mat& b, int interp) {
     bb.convertTo(o.f2, CV_32F, 1.0 / 255);
     cv::Mat win;
     cv::createHanningWindow(win, o.f1.size(), CV_32F);
-    o.shift = cv::phaseCorrelate(o.f1, o.f2, win, &o.response);
+    // phaseCorrelate multiplies the window into its inputs in place when no padding is needed,
+    // so it gets copies; once with OpenCV's IPP DFT (default) and once with OpenCV's own DFT.
+    {
+        cv::Mat a1 = o.f1.clone(), a2 = o.f2.clone();
+        o.shift = cv::phaseCorrelate(a1, a2, win, &o.response);
+        bool ipp = cv::ipp::useIPP();
+        cv::ipp::setUseIPP(false);
+        cv::Mat b1 = o.f1.clone(), b2 = o.f2.clone();
+        o.shiftNoIpp = cv::phaseCorrelate(b1, b2, win, &o.responseNoIpp);
+        cv::ipp::setUseIPP(ipp);
+    }
     o.filled = o.blurred.clone();
     o.ffmask = cv::Mat::zeros(o.filled.rows + 2, o.filled.cols + 2, CV_8U);
     o.area = cv::floodFill(o.filled, o.ffmask, cv::Point(o.filled.cols / 2, o.filled.rows / 2), cv::Scalar(255), &o.ffrect,
@@ -89,9 +99,10 @@ ChainOut runLite(const cv::Mat& a_, const cv::Mat& b_, int interp) {
     o.f2 = toC(f2);
     cvl::createHanningWindow(win, f1.sizeOf(), CV_32F);
     double resp = 0;
-    cvl::Point2d sh = cvl::phaseCorrelate(f1, f2, win, &resp);
-    o.shift = cv::Point2d(sh.x, sh.y);
-    o.response = resp;
+    cvl::Mat a1 = f1.clone(), a2 = f2.clone();
+    cvl::Point2d sh = cvl::phaseCorrelate(a1, a2, win, &resp);
+    o.shift = o.shiftNoIpp = cv::Point2d(sh.x, sh.y);
+    o.response = o.responseNoIpp = resp;
     cvl::Mat filled = blurred.clone();
     cvl::Mat ffmask = cvl::Mat::zeros(filled.rows + 2, filled.cols + 2, CV_8U);
     cvl::Rect rr;
@@ -134,9 +145,11 @@ VTEST(pipeline_end_to_end) {
             record("pipeline: findHomography mask", nm, compare(r.inliers, l.inliers));
             record("pipeline: H.inv()", nm, compare(r.Hinv, l.Hinv), 1e-6);
             record("pipeline: convertTo", nm, compare(r.f1, l.f1));
+            cv::Mat s0 = (cv::Mat_<double>(1, 3) << r.shiftNoIpp.x, r.shiftNoIpp.y, r.responseNoIpp);
             cv::Mat s1 = (cv::Mat_<double>(1, 3) << r.shift.x, r.shift.y, r.response);
             cv::Mat s2 = (cv::Mat_<double>(1, 3) << l.shift.x, l.shift.y, l.response);
-            record("pipeline: phaseCorrelate", nm, compare(s1, s2), 1e-6);
+            record("pipeline: phaseCorrelate (IPP off)", nm, compare(s0, s2));
+            record("pipeline: phaseCorrelate (IPP on)", nm, compare(s1, s2), 2e-3, "OpenCV uses Intel IPP DFT (x86 only)");
             record("pipeline: floodFill image", nm, compare(r.filled, l.filled));
             record("pipeline: floodFill mask", nm, compare(r.ffmask, l.ffmask));
             recordBool("pipeline: floodFill area/rect", nm, r.area == l.area && r.ffrect == l.ffrect, true,
