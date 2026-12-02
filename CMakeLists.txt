@@ -53,6 +53,12 @@ if(CVLITE_BUILD_TESTS)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(cvlite_verify PRIVATE -ffp-contract=off)
   endif()
+
+  # Speed comparison against OpenCV (see tests/bench.cpp and tests/bench_report.py)
+  add_executable(cvlite_bench ${CMAKE_CURRENT_SOURCE_DIR}/tests/bench.cpp)
+  target_link_libraries(cvlite_bench PRIVATE cvlite_testns ${OpenCV_LIBS})
+  target_include_directories(cvlite_bench PRIVATE ${OpenCV_INCLUDE_DIRS})
+  target_compile_definitions(cvlite_bench PRIVATE CVLITE_TEST_DATA_DIR="${CVLITE_TEST_DATA_DIR}")
 endif()
 
 # Example showing drop-in usage through the compat include path (opencv2/opencv.hpp -> cvlite)
