@@ -8,7 +8,7 @@
 
 ## 1. 목표와 현재 상태
 - **목표**: C++ 코드가 쓰는 OpenCV 함수를 의존성 없는 자체 구현(`cvlite`)으로 바꾸되, 출력이 OpenCV와 같아야 한다.
-- **저장소**: `bksain/ss-iqa-agent`, 브랜치 `ccr-a24afd56-je6dnz`, 디렉터리 `cvlite/` (HEAD 기준 커밋 `b9ff0a9` 이후).
+- **저장소**: `bksain/cvlite` (`main` 브랜치, 저장소 루트가 라이브러리). 개발 이력의 원본은 `bksain/ss-iqa-agent`의 `ccr-a24afd56-je6dnz` 브랜치 `cvlite/` 디렉터리다.
 - **사용법**: 기존 코드는 그대로 두고 include 경로를 `cvlite/compat`으로 바꾸면 된다. `#include <opencv2/opencv.hpp>`가 cvlite를 가리킨다. 기본 네임스페이스는 `cv`다.
 
 | 함수 | x86 OpenCV와 동일 | 공식 Android SDK(arm64)와 동일 |
@@ -125,8 +125,9 @@
 
 ## 5. 새 세션에서 처음부터 빌드·검증하는 법
 
-**(1) 기준 OpenCV 4.14.0 빌드 (x86)**
+**(1) 기준 OpenCV 4.14.0 빌드 (x86)** — cvlite 저장소와 같은 상위 폴더에서
 ```bash
+git clone https://github.com/bksain/cvlite
 git clone --depth 1 -b 4.14.0 https://github.com/opencv/opencv.git opencv-src
 cmake -S opencv-src -B opencv-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PWD/opencv-install \
   -DBUILD_LIST=core,imgproc,imgcodecs,video,calib3d -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF \
@@ -138,12 +139,13 @@ make -C opencv-build -j4 install          # 약 15분
 
 **(2) cvlite 검증과 벤치**
 ```bash
-cmake -S cvlite -B build -DCVLITE_BUILD_TESTS=ON -DOpenCV_DIR=$PWD/opencv-install/lib/cmake/opencv4 \
-      -DCVLITE_TEST_DATA_DIR=$PWD/opencv-src/samples/data
+cd cvlite
+cmake -S . -B build -DCVLITE_BUILD_TESTS=ON -DOpenCV_DIR=$PWD/../opencv-install/lib/cmake/opencv4 \
+      -DCVLITE_TEST_DATA_DIR=$PWD/../opencv-src/samples/data
 make -C build -j4 cvlite_verify cvlite_bench
 ./build/cvlite_verify            # 전체 (기대값: failures=0)
 ./build/cvlite_verify lk         # 이름 필터 (lk, resize, homography, ...)
-cvlite/tests/bench_run.sh build/cvlite_bench runs 3 && python3 cvlite/tests/bench_report.py runs
+tests/bench_run.sh build/cvlite_bench runs 3 && python3 tests/bench_report.py runs
 ```
 
 **(3) 안드로이드 검증 (QEMU, 폰 없이)**
@@ -155,7 +157,7 @@ cvlite/tests/bench_run.sh build/cvlite_bench runs 3 && python3 cvlite/tests/benc
 - NDK는 심볼릭 링크가 있으니 `unzip`으로 푼다(Python zipfile은 안 됨).
 ```bash
 NDK=.../android-ndk-r27c SDK=.../OpenCV-android-sdk/sdk/native DATA=.../samples/data OUT=build-android \
-  cvlite/tests/android_build.sh            # BENCH=1 이면 cvlite_bench도 만든다
+  tests/android_build.sh                   # BENCH=1 이면 cvlite_bench도 만든다
 QEMU_CPU=cortex-a76 qemu-aarch64-static build-android/cvlite_verify lk                       # NEON
 QEMU_CPU=max,sve-default-vector-length=16 qemu-aarch64-static build-android/cvlite_verify lk # SVE2 (폰과 같은 128비트)
 ```
@@ -185,4 +187,4 @@ QEMU_CPU=max,sve-default-vector-length=16 qemu-aarch64-static build-android/cvli
 3. 안드로이드 `resize`/`GaussianBlur`의 KleidiCV 호환(필요 시).
 
 ## 9. 다음 세션 시작 프롬프트 예시
-> `bksain/ss-iqa-agent`의 `ccr-a24afd56-je6dnz` 브랜치에 있는 `cvlite/`(OpenCV 대체 라이브러리)를 이어서 작업한다. `cvlite/HANDOFF.md`를 먼저 읽고 원칙을 따른다: 코드 가독성 우선, 출력은 OpenCV 4.14와 비트 동일 유지(변경 후 `cvlite_verify` 실패 0 확인). 이번 작업: (여기에 할 일)
+> GitHub `bksain/cvlite`(OpenCV 대체 라이브러리)를 이어서 작업한다. 저장소의 `HANDOFF.md`를 먼저 읽고 원칙을 따른다: 코드 가독성 우선, 출력은 OpenCV 4.14와 비트 동일 유지(변경 후 `cvlite_verify` 실패 0 확인). 이번 작업: (여기에 할 일)

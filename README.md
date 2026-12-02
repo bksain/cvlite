@@ -185,14 +185,14 @@ Android OpenCV는 LK의 레벨별 반복(`cv_hal_LKOpticalFlowLevel`)과 Scharr 
 
 ```bash
 # 라이브러리만
-cmake -S cvlite -B build && cmake --build build -j
+cmake -S . -B build && cmake --build build -j
 
 # ARM/Android 대상 빌드: clang(NDK)과 같은 FP contraction 사용
-cmake -S cvlite -B build-arm -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake \
+cmake -S . -B build-arm -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake \
       -DANDROID_ABI=arm64-v8a -DCVLITE_FP_CONTRACT=on
 
 # 검증 (OpenCV 필요)
-cmake -S cvlite -B build -DCVLITE_BUILD_TESTS=ON -DOpenCV_DIR=<opencv>/lib/cmake/opencv4 \
+cmake -S . -B build -DCVLITE_BUILD_TESTS=ON -DOpenCV_DIR=<opencv>/lib/cmake/opencv4 \
       -DCVLITE_TEST_DATA_DIR=<opencv-src>/samples/data
 cmake --build build -j && ./build/cvlite_verify            # 전체
 ./build/cvlite_verify homography                             # 이름 필터
