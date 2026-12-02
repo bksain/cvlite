@@ -84,17 +84,86 @@ cv::Mat Hinv = H.inv();
 
 `tests/`의 `cvlite_verify`는 실제 OpenCV 4.14.0과 cvlite를 한 바이너리에 링크해(네임스페이스 `cv` vs `cvl`) 같은 입력(OpenCV samples/data 실영상 + 합성영상, ROI/비연속 메모리, 모든 파라미터 조합)으로 출력을 원소 단위 비교합니다.
 
-RESULTS_PLACEHOLDER
+전체 원시 결과: `docs/verification_x86_64.txt`, `docs/verification_arm64_clang_carotene.txt`.
+
+### 5.1 x86-64 (기준: OpenCV 4.14.0, AVX2/AVX-512 dispatch, Intel IPP 켜짐) — **29,037 케이스, 실패 0**
+
+| 함수 | 케이스 | 비트 동일 | 비고 |
+|---|---:|---:|---|
+| Mat / clone / zeros / ones / ROI / MatExpr / copyTo / setTo | 106 | 106 | |
+| Mat::convertTo (7×7 depth × 8 scale × 연속/ROI/소형 × 1·3ch + in-place) | 2,368 | 2,368 | |
+| bitwise_not / and / or (mask, scalar, ROI, in-place) | 152 | 152 | |
+| Mat::inv / invert (LU, Cholesky, SVD, EIG, 특이행렬, 반환값) | 372 | 372 | |
+| GaussianBlur (모든 border, ROI, in-place, 8U/16U/16S/32F/64F, 1MPix 초과 타일링) | 1,466 | 1,466 | |
+| dilate / erode / getStructuringElement | 3,995 | 3,995 | |
+| floodFill (이미지·마스크·면적·rect 모두 비교) | 2,260 | 2,260 | |
+| goodFeaturesToTrack (+cornerMinEigenVal / cornerHarris) | 421 | 421 | 코너 좌표·순서까지 동일 |
+| calcOpticalFlowPyrLK (nextPts / status / err) + buildOpticalFlowPyramid | 161 | 161 | |
+| findHomography RANSAC th=2.0 (H, inlier mask) | 182 | 182 | 그 외 threshold·LMEDS·method 0 포함 총 412 전부 동일 |
+| phaseCorrelate (IPP off) | 480 | 480 | |
+| resize (IPP를 타지 않는 경로) | 4,440 | 4,440 | |
+| **end-to-end 파이프라인** (resize→GaussianBlur→GFTT→LK→RANSAC(2.0)→inv, phaseCorrelate, floodFill→dilate→bitwise; 4개 실영상 쌍 × 2) | 152 | 148 | 4건 = IPP 켜진 phaseCorrelate (최대 8.8e-4 px) |
+
+IPP 때문에 비트 동일이 불가능한 항목(OpenCV가 x86에서만 Intel IPP(비공개 바이너리)로 보내는 경우; `cv::ipp::setUseIPP(false)` 하면 전부 비트 동일):
+`resize` CUBIC/LANCZOS4 전 타입 및 16U/16S/32F/64F LINEAR (최대 1 LSB / 32F 1e-5), `dft` (32F 최대 9e-5), `phaseCorrelate` (최대 4.7e-6 px, 파이프라인 최악 8.8e-4 px), 일부 `Sobel/Scharr` 8U→16S·32F 조합 (최대 1 LSB).
+
+### 5.2 AArch64 (QEMU, clang 18 = NDK r27 컴파일러, NEON + carotene HAL; KleidiCV 없음)
+
+| 함수 | 케이스 | 비트 동일 | 원인 |
+|---|---:|---:|---|
+| Mat 계열, convertTo, bitwise, clone/zeros/ones | 2,626 | 2,626 | |
+| GaussianBlur | 1,466 | 1,466 | |
+| floodFill | 2,260 | 2,260 | |
+| goodFeaturesToTrack (좌표) | 81 | 81 | |
+| calcOpticalFlowPyrLK nextPts/status/err | 147 | 147 | |
+| inv / LU / SVD / eigen / determinant | 504 | 504 | |
+| dft / phaseCorrelate | 1,000+ | 전부 | |
+| pyrDown, sepFilter2D, boxFilter, cornerMinEigenVal | | 전부 | |
+| dilate / erode | 3,035 | 3,011 | 24건 = BORDER_WRAP: x86 OpenCV는 예외, ARM carotene HAL은 처리 |
+| resize | 4,982 | 4,371 | 8U LINEAR는 carotene의 별도 구현(최대 3 LSB), 32F 등은 SIMD 에뮬레이션부의 FMA 차이 |
+| findHomography H (mask는 전부 동일) | 207 | 37 | ARM용 행렬연산(LM 정제) FMA 패턴 미모델링, 상대오차 ~1e-6 |
+| cornerHarris | 80 | 0 | 동일 원인(FMA), 최대 7e-7 |
+
+**발견 사항**: ARM의 OpenCV는 clang 기본값(`-ffp-contract=on`)으로 `a*b+c`를 FMA로 합쳐 컴파일됩니다. cvlite도 ARM에서 `-DCVLITE_FP_CONTRACT=on`으로 빌드해야 하며, 이것만으로 불일치가 2,145 → 699건으로 줄었습니다(위 표). 또한 **OpenCV 자체도 x86과 ARM의 float 결과가 서로 다릅니다** — "같은 출력"은 대상 플랫폼별로 정의해야 합니다.
+
+**미검증**: 공식 OpenCV Android SDK(arm64-v8a)는 carotene 외에 **KleidiCV 26.03 HAL**을 포함하며, `convertScale`(convertTo), `gaussian_blur`, `morphology`(dilate), `resize`, `pyrdown`, `sobel`/`scharr_deriv`, `threshold`, `min_max_idx`, `standalone_lucas_kanade_alg_u8` 등을 가로챕니다(`libkleidicv_hal.a` 심볼로 확인). 실제 안드로이드 결과와의 비교는 NDK 툴체인으로 SDK 정적 라이브러리를 링크한 테스트가 필요합니다(아래 7절 참고).
+
+### 5.3 성능 (x86-64, 1080p 8U, ms; OpenCV는 SIMD+IPP)
+
+| 함수 | OpenCV 1스레드 | cvlite 1스레드 | OpenCV 4스레드 | cvlite 4스레드 |
+|---|---:|---:|---:|---:|
+| resize LINEAR ×0.5 | 0.147 | 0.218 | 0.072 | 0.211 |
+| resize AREA ×0.25 | 0.851 | 0.715 | 0.398 | 0.663 |
+| resize CUBIC ×0.6 | 1.535 | 4.439 | 1.196 | 3.350 |
+| GaussianBlur (8U 5×5 + 32F 7×7 등 합계) | 4.37 | 32.5 | 1.75 | 9.80 |
+| dilate (8U 5×5 ellipse + 3×3) | 0.85 | 1.59 | 0.51 | 1.07 |
+| goodFeaturesToTrack (max 500) | 21.1 | 47.9 | 19.4 | 30.0 |
+| calcOpticalFlowPyrLK (500점, 21×21, 3레벨) | 7.3 | 14.8 | 2.2 | 14.5 |
+| findHomography RANSAC (N=500, 이상치 30%) | 1.03 | 0.99 | 1.03 | 1.00 |
+| convertTo 8U→32F ×1/255 | 0.54 | 1.25 | 0.50 | 0.90 |
+| phaseCorrelate 320×240 (IPP off / on) | 4.15 / 2.14 | 4.09 | | |
+| floodFill | 1.06 | 1.37 | | |
+
+cvlite는 SIMD 없이 스칼라 C++(일부 함수만 스레드 분할)이므로 필터 계열은 2–7배 느리고, RANSAC·inv·phaseCorrelate·floodFill은 동급입니다. 결과를 바꾸지 않는 최적화(NEON 인트린식으로 같은 연산 순서 재현, LK 점 단위 병렬화)는 추후 적용 가능합니다.
+
 
 ## 6. 알려진 차이 / 제한
 
-LIMITS_PLACEHOLDER
+- **Intel IPP 경로(x86 전용)**: 위 5.1의 항목은 IPP가 비공개라 비트 재현 불가(오차 범위 명시). ARM/IPP 미사용 빌드에서는 해당 없음.
+- **ARM**: clang + carotene 구성에서 남은 차이는 (1) SIMD 인트린식을 에뮬레이션하는 일부 지점이 `-ffp-contract=on`에서 합쳐짐, (2) carotene 고유 구현(8U bilinear resize, WRAP 모폴로지), (3) KleidiCV 미검증. 
+- **스레드 분할 의존성**: OpenCV GaussianBlur 등은 1MPix 초과 시 스레드 수에 따라 타일 경계가 정해지며 cvlite는 CPU affinity로 같은 값을 계산합니다. 앱에서 `cv::setNumThreads`를 바꿨다면 `CVLITE_NUM_THREADS`도 맞춰야 합니다.
+- 미구현: `findHomography`의 `RHO`, 3채널 초과 일부 경로, `Mat` 3차원 이상, `UMat`.
+- `solve(..., DECOMP_NORMAL)`은 최대 20 ULP 차이(일반 gemm 경로 미세 차이).
 
 ## 7. 빌드 & 테스트
 
 ```bash
 # 라이브러리만
 cmake -S cvlite -B build && cmake --build build -j
+
+# ARM/Android 대상 빌드: clang(NDK)과 같은 FP contraction 사용
+cmake -S cvlite -B build-arm -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake \
+      -DANDROID_ABI=arm64-v8a -DCVLITE_FP_CONTRACT=on
 
 # 검증 (OpenCV 필요)
 cmake -S cvlite -B build -DCVLITE_BUILD_TESTS=ON -DOpenCV_DIR=<opencv>/lib/cmake/opencv4 \

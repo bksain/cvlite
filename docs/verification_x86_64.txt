@@ -1,0 +1,115 @@
+# x86-64 (AVX-512/AVX2 dispatch, Intel IPP on, 4 threads) vs OpenCV 4.14.0 — CVLITE_BENCH=1, times in ms
+OpenCV reference: 4.14.0
+cv::useOptimized=1  IPP=1  threads=4
+function                            cases  exact   pass   maxAbsDiff     maxULP  elem-mismatch time ref/lite (ms)
+Mat::zeros                              8      8      8            0          0       0/1008    
+Mat::ones                               8      8      8            0          0       0/1008    
+Mat::eye                                8      8      8            0          0       0/1008    
+Mat::clone                             16     16     16            0          0       0/4016    
+Mat::setTo                             16     16     16            0          0       0/7072    
+Mat (ROI/header)                       16     16     16            0          0       0/16      
+Mat::copyTo                            16     16     16            0          0       0/7072    
+Mat (MatExpr assign)                    2      2      2            0          0       0/109     
+Mat_ (comma init)                       1      1      1            0          0       0/9       
+Mat::reshape                            1      1      1            0          0       0/9       
+Mat::row/col                            2      2      2            0          0       0/6       
+Mat (vector ctor)                       1      1      1            0          0       0/6       
+Mat::checkVector                        1      1      1            0          0       0/1       
+Mat (operator*)                         4      4      4            0          0       0/642     
+Mat (operator+-)                        2      2      2            0          0       0/609     
+Mat (operator/)                         1      1      1            0          0       0/9       
+Mat::t                                  1      1      1            0          0       0/9       
+Mat (compare ops)                       2      2      2            0          0       0/1200    
+Mat::convertTo                       2361   2361   2361            0          0       0/3397848 0.498 / 0.897
+bitwise_and                            60     60     60            0          0       0/146706  
+bitwise_or                             61     61     61            0          0       0/147606  
+bitwise_not                            31     31     31            0          0       0/74253   
+cornerMinEigenVal                     180    180    180            0          0       0/82224540 
+cornerHarris                           80     80     80            0          0       0/36544240 
+goodFeaturesToTrack                    82     82     82            0          0       0/681     19.374 / 29.962
+goodFeaturesToTrack (quality out)      80     80     80            0          0       0/53531   
+getGaussianKernel                    1066   1066   1066            0          0       0/22386   
+GaussianBlur                         1468   1468   1468            0          0       0/157670932 1.753 / 9.804
+Sobel                                5787   5648   5787    2.867e+04    2097152 2078806/577715097 0.757 / 2.251
+Scharr                                 62     58     62    2.458e+04      65536   38237/5499792 
+getDerivKernels                       624    624    624            0          0       0/6640    
+sepFilter2D                           276    276    276            0          0       0/24379392 
+boxFilter                            1579   1579   1579            0          0       0/165410258 6.470 / 3.051
+floodFill                            2261   2261   2261            0          0       0/56227879 1.080 / 1.373
+pyrDown                               871    871    871            0          0       0/3943677 0.176 / 0.658
+findHomography RANSAC th=2 (H)         91     91     91            0          0       0/795     
+findHomography RANSAC th=2 (inlier mask)     91     91     91            0          0       0/27605   
+findHomography RANSAC other th (H)     21     21     21            0          0       0/189     
+findHomography RANSAC other th (inlier mask)     21     21     21            0          0       0/10323   
+findHomography LMEDS (H)               67     67     67            0          0       0/587     
+findHomography LMEDS (inlier mask)     67     67     67            0          0       0/8991    
+findHomography method0 (H)             21     21     21            0          0       0/189     
+findHomography method0 (inlier mask)     21     21     21            0          0       0/7551    
+findHomography (H)                      8      8      8            0          0       0/63      1.026 / 1.000
+findHomography (inlier mask)            5      5      5            0          0       0/600     
+invert / Mat::inv                     193    193    193            0          0       0/11278   0.131 / 0.164
+invert (return)                       180    180    180            0          0       0/180     
+determinant                            12     12     12            0          0       0/12      
+solve                                  88     86     88    1.665e-16         20       6/744     
+solve (return)                         80     80     80            0          0       0/80      
+eigen (values)                         10     10     10            0          0       0/70      
+eigen (vectors)                        10     10     10            0          0       0/750     
+SVDecomp                               90     90     90            0          0       0/3006    
+SVBackSubst                            10     10     10            0          0       0/136     
+calcOpticalFlowPyrLK nextPts           50     50     50            0          0       0/36123   2.230 / 14.458
+calcOpticalFlowPyrLK status            49     49     49            0          0       0/18061   
+calcOpticalFlowPyrLK err               49     49     49            0          0       0/15981   
+buildOpticalFlowPyramid                14     14     14            0          0       0/1743426 
+getStructuringElement                 960    960    960            0          0       0/46080   
+dilate                               1524   1524   1524            0          0       0/196143780 0.514 / 1.071
+erode                                1513   1513   1513            0          0       0/191931008 
+dft real->CCS (IPP off)                72     72     72            0          0       0/266528  
+dft real->complex (IPP off)            36     36     36            0          0       0/266528  
+idft CCS->real (IPP off)               36     36     36            0          0       0/133264  
+dft complex (IPP off)                  36     36     36            0          0       0/266528  
+idft complex (IPP off)                 36     36     36            0          0       0/266528  
+idft complex->real (IPP off)           36     36     36            0          0       0/133264  
+dft rows (IPP off)                     28     28     28            0          0       0/133188  
+dft real->CCS (IPP on)                 72     22     72    7.629e-05      86016  239552/266528  
+dft real->complex (IPP on)             36     23     36    1.307e-12 4395513236313604096  129247/266528  
+idft CCS->real (IPP on)                36     11     36    5.364e-07     108261  120378/133264  
+dft complex (IPP on)                   36     11     36    9.155e-05    1122304  239945/266528  
+idft complex (IPP on)                  36     11     36     5.96e-07    2807526  243961/266528  
+idft complex->real (IPP on)            36     23     36    7.772e-15     104857   64619/133264  
+dft rows (IPP on)                      28      3     28    3.815e-06     131072  109518/133188  
+getOptimalDFTSize                       1      1      1            0          0       0/1       
+mulSpectrums                           80     80     80            0          0       0/20496   
+magnitude (IPP off)                     2      2      2            0          0       0/1702    
+magnitude (IPP on)                      2      0      2    4.768e-07          1     224/1702    
+createHanningWindow                    10     10     10            0          0       0/638184  
+phaseCorrelate (IPP off)              242    242    242            0          0       0/720     4.077 / 4.032
+phaseCorrelate (IPP off) (input side-effect)    240    240    240            0          0       0/9208160 
+phaseCorrelate (IPP on)               242      2    242    4.709e-06 158192778752     672/720     2.277 / 4.047
+phaseCorrelate (IPP on) (input side-effect)    240    240    240            0          0       0/9208160 
+pipeline: resize                        8      8      8            0          0       0/2867968 
+pipeline: GaussianBlur                  8      8      8            0          0       0/2867968 
+pipeline: goodFeaturesToTrack           8      8      8            0          0       0/5934    
+pipeline: LK nextPts                    8      8      8            0          0       0/5934    
+pipeline: LK status                     8      8      8            0          0       0/2967    
+pipeline: LK err                        8      8      8            0          0       0/2967    
+pipeline: findHomography H              8      8      8            0          0       0/72      
+pipeline: findHomography mask           8      8      8            0          0       0/2744    
+pipeline: H.inv()                       8      8      8            0          0       0/72      
+pipeline: convertTo                     8      8      8            0          0       0/2867968 
+pipeline: phaseCorrelate (IPP off)      8      8      8            0          0       0/24      
+pipeline: phaseCorrelate (IPP on)       8      0      8    0.0008843 17563087667200      24/24      
+pipeline: floodFill image               8      8      8            0          0       0/2867968 
+pipeline: floodFill mask                8      8      8            0          0       0/2886216 
+pipeline: floodFill area/rect           8      8      8            0          0       0/8       
+pipeline: dilate                        8      8      8            0          0       0/2886216 
+pipeline: bitwise_not                   8      8      8            0          0       0/2886216 
+pipeline: bitwise_and                   8      8      8            0          0       0/2867968 
+pipeline: bitwise_or                    8      8      8            0          0       0/2867968 
+resize                               4440   4440   4440            0          0       0/2058641676 
+resize [IPP path]                     542    256    542            1 1753767936 31371440/417760870 
+resize bench 1080p 8UC1 LINEAR x0.5      1      1      1            0          0       0/1       0.072 / 0.211
+resize bench 1080p 8UC1 LINEAR x0.37      1      1      1            0          0       0/1       0.203 / 0.556
+resize bench 1080p 8UC1 AREA x0.25      1      1      1            0          0       0/1       0.398 / 0.663
+resize bench 1080p 8UC1 CUBIC x0.6      1      1      1            0          0       0/1       1.196 / 3.350
+
+TOTAL cases=29037 failures=0

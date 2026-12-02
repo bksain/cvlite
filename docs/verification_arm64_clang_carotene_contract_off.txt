@@ -1,0 +1,108 @@
+# Same as verification_arm64_clang_carotene.txt but cvlite built with -ffp-contract=off (shows the effect of compiler FMA contraction)
+function                            cases  exact   pass   maxAbsDiff     maxULP  elem-mismatch time ref/lite (ms)
+Mat::zeros                              8      8      8            0          0       0/1008    
+Mat::ones                               8      8      8            0          0       0/1008    
+Mat::eye                                8      8      8            0          0       0/1008    
+Mat::clone                             16     16     16            0          0       0/4016    
+Mat::setTo                             16     16     16            0          0       0/7072    
+Mat (ROI/header)                       16     16     16            0          0       0/16      
+Mat::copyTo                            16     16     16            0          0       0/7072    
+Mat (MatExpr assign)                    2      2      2            0          0       0/109     
+Mat_ (comma init)                       1      1      1            0          0       0/9       
+Mat::reshape                            1      1      1            0          0       0/9       
+Mat::row/col                            2      2      2            0          0       0/6       
+Mat (vector ctor)                       1      1      1            0          0       0/6       
+Mat::checkVector                        1      1      1            0          0       0/1       
+Mat (operator*)                         4      4      4            0          0       0/642     
+Mat (operator+-)                        2      2      2            0          0       0/609     
+Mat (operator/)                         1      1      1            0          0       0/9       
+Mat::t                                  1      1      1            0          0       0/9       
+Mat (compare ops)                       2      2      2            0          0       0/1200    
+Mat::convertTo                       2360   2360   2360            0          0       0/3397848 
+bitwise_and                            60     60     60            0          0       0/146706  
+bitwise_or                             61     61     61            0          0       0/147606  
+bitwise_not                            31     31     31            0          0       0/74253   
+cornerMinEigenVal                     180    146    180    4.768e-07  813694976   23765/82224540 
+cornerHarris                           80     61     80    9.537e-07     149504   13683/36544240 
+goodFeaturesToTrack                    81     81     81            0          0       0/680     
+goodFeaturesToTrack (quality out)      80     75     75    1.118e-08          3      22/53531   
+getGaussianKernel                    1066   1066   1066            0          0       0/22386   
+GaussianBlur                         1466   1283   1442            1      10240 4537287/153523732 
+Sobel                                5786   5251   5744            1 8842466024621080576 10679713/575641497 
+Scharr                                 62     55     59    1.192e-07    2097152   53457/5499792 
+getDerivKernels                       624    596    596            3  268435456     128/6640    
+sepFilter2D                           276    118    238            1 8878843610436121746 6108200/24379392 
+boxFilter                            1578   1578   1578            0          0       0/159189458 
+floodFill                            2260   2260   2260            0          0       0/56227878 
+pyrDown                               870    606    606    0.0002441          3   19361/3943676 
+findHomography RANSAC th=2 (H)         91      3     90    8.607e-06 4668663253     679/795     
+findHomography RANSAC th=2 (inlier mask)     91     91     91            0          0       0/27605   
+findHomography RANSAC other th (H)     21      0     21    9.851e-08  519625693     167/189     
+findHomography RANSAC other th (inlier mask)     21     21     21            0          0       0/10323   
+findHomography LMEDS (H)               67      2     62        329.5 9223372036854775807     513/587     
+findHomography LMEDS (inlier mask)     67     65     65            1          0       4/8991    
+findHomography method0 (H)             21      0     21    2.393e-07 8703567141     165/189     
+findHomography method0 (inlier mask)     21     21     21            0          0       0/7551    
+findHomography (H)                      7      0      0    4.209e-09   27442830      57/63      
+findHomography (inlier mask)            5      5      5            0          0       0/600     
+invert / Mat::inv                     192     63    186    1.538e+16 4849060250876565146    8769/11278   
+invert (return)                       180    139    139            0          0      41/180     
+determinant                            12      6      6    4.797e-06 10802673676       6/12      
+solve                                  88     20     88    6.104e-05        542     523/744     
+solve (return)                         80     80     80            0          0       0/80      
+eigen (values)                         10      4     10    4.768e-07          7      33/70      
+eigen (vectors)                        10      2     10    1.073e-06      14916     672/750     
+SVDecomp                               90     20     90    9.537e-07 4083404849564516    2758/3006    
+SVBackSubst                            10      0     10    1.192e-06        418     124/136     
+calcOpticalFlowPyrLK nextPts           49      1     20          360 2227714123    3394/36122   
+calcOpticalFlowPyrLK status            49     48     48            1          0       1/18061   
+calcOpticalFlowPyrLK err               49      3     24         54.5 1113193994     885/15983   
+buildOpticalFlowPyramid                14     14     14            0          0       0/1743426 
+getStructuringElement                 960    960    960            0          0       0/46080   
+dilate                               1522   1510   1510            0          0      12/191996580 
+erode                                1513   1501   1501            0          0      12/191931008 
+dft real->CCS (IPP off)                72     20     20    5.341e-05      36864  221098/266528  
+dft real->complex (IPP off)            36     10     10    5.341e-05 8782019273372467200  221110/266528  
+idft CCS->real (IPP off)               36     12     12    4.172e-07      80357  107745/133264  
+dft complex (IPP off)                  36     11     11    9.155e-05     720896  221316/266528  
+idft complex (IPP off)                 36      9      9    4.768e-07     282796  216841/266528  
+idft complex->real (IPP off)           36     12     12    4.172e-07      81162  107727/133264  
+dft rows (IPP off)                     28      5      5    2.861e-06      51200   81152/133188  
+dft real->CCS (IPP on)                 72     20     72    5.341e-05      36864  221098/266528  
+dft real->complex (IPP on)             36     10     36    5.341e-05 8782019273372467200  221110/266528  
+idft CCS->real (IPP on)                36     12     36    4.172e-07      80357  107745/133264  
+dft complex (IPP on)                   36     11     36    9.155e-05     720896  221316/266528  
+idft complex (IPP on)                  36      9     36    4.768e-07     282796  216841/266528  
+idft complex->real (IPP on)            36     12     36    4.172e-07      81162  107727/133264  
+dft rows (IPP on)                      28      5     28    2.861e-06      51200   81152/133188  
+getOptimalDFTSize                       1      1      1            0          0       0/1       
+mulSpectrums                           80     42     42     2.22e-16 84960615670    2726/20496   
+magnitude (IPP off)                     2      1      1    9.537e-07          2     386/1702    
+magnitude (IPP on)                      2      1      2    9.537e-07          2     386/1702    
+createHanningWindow                    10      7      7    1.685e-12      77181   65328/638184  
+phaseCorrelate (IPP off)              240      0      0    7.004e-06 233589790208     661/720     
+phaseCorrelate (IPP off) (input side-effect)    240    240    240            0          0       0/9208160 
+phaseCorrelate (IPP on)               240      0    240    7.004e-06 233589790208     661/720     
+phaseCorrelate (IPP on) (input side-effect)    240    240    240            0          0       0/9208160 
+pipeline: resize                        8      8      8            0          0       0/2867968 
+pipeline: GaussianBlur                  8      8      8            0          0       0/2867968 
+pipeline: goodFeaturesToTrack           8      8      8            0          0       0/5934    
+pipeline: LK nextPts                    8      0      2      0.02353      20496     513/5934    
+pipeline: LK status                     8      8      8            0          0       0/2967    
+pipeline: LK err                        8      0      2     0.006661       6985     166/2967    
+pipeline: findHomography H              8      0      2    0.0001837 402908709059      65/72      
+pipeline: findHomography mask           8      8      8            0          0       0/2744    
+pipeline: H.inv()                       8      0      2    0.0004465 2061566784165      72/72      
+pipeline: convertTo                     8      8      8            0          0       0/2867968 
+pipeline: phaseCorrelate (IPP off)      8      0      0     0.001622 2598268144393      24/24      
+pipeline: phaseCorrelate (IPP on)       8      0      8     0.001622 2598268144393      24/24      
+pipeline: floodFill image               8      8      8            0          0       0/2867968 
+pipeline: floodFill mask                8      8      8            0          0       0/2886216 
+pipeline: floodFill area/rect           8      8      8            0          0       0/8       
+pipeline: dilate                        8      8      8            0          0       0/2886216 
+pipeline: bitwise_not                   8      8      8            0          0       0/2886216 
+pipeline: bitwise_and                   8      8      8            0          0       0/2867968 
+pipeline: bitwise_or                    8      8      8            0          0       0/2867968 
+resize                               4982   3903   3903            3 189608245592598 44091191/2476402546 
+
+TOTAL cases=29016 failures=2145
