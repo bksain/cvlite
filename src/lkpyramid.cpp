@@ -271,7 +271,7 @@ void samplePatch(const Ctx& c, int cx, int cy, const Coeffs& k, const Variant& v
     const int W = c.ww * c.cn, cn = c.cn;
     unsigned lxx[64] = {0}, lxy[64] = {0}, lyy[64] = {0};
     float fxx = 0, fxy = 0, fyy = 0;
-    const bool scalarPath = !v.sve2 && W <= 4;  // NEON: no vector tail for tiny windows
+    const bool scalarPath = !v.sve2 && W < 4;  // NEON: W<4 -> no vector block, scalar path (W==4 is one 4-block)
     int* pxx = c.tmp;
     int* pxy = c.tmp + W;
     int* pyy = c.tmp + 2 * W;
@@ -328,7 +328,7 @@ void mismatch(const Ctx& c, int cx, int cy, const Coeffs& k, const Variant& v, f
     const int W = c.ww * c.cn, cn = c.cn;
     unsigned lx[64] = {0}, ly[64] = {0};
     float fx = 0, fy = 0;
-    const bool scalarPath = !v.sve2 && W <= 4;
+    const bool scalarPath = !v.sve2 && W < 4;
     int* px = c.tmp;
     int* py = c.tmp + W;
     for (int y = 0; y < c.wh; y++) {

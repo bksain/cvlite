@@ -122,3 +122,53 @@ VTEST(lk_stress_random) {
     }
     std::printf("  lk_stress_random: %d configurations\n", ncases);
 }
+
+// Deterministic edge cases: window row widths W = winWidth*cn from 3 to 36 (OpenCV needs win >= 3), which
+// exercises the scalar path (W<4), the single 4-pixel block (W==4), the masked tail (W%4!=0)
+// and SVE2 partial chunks of KleidiCV-compatible builds as well as OpenCV's own tails.
+VTEST(lk_small_windows) {
+    cv::Mat a = loadColor("basketball1.png"), b = loadColor("basketball2.png");
+    if (a.empty() || b.empty()) return;
+    cv::resize(a, a, cv::Size(320, 240), 0, 0, cv::INTER_AREA);
+    cv::resize(b, b, cv::Size(320, 240), 0, 0, cv::INTER_AREA);
+    for (int cn : {1, 3, 4}) {
+        cv::Mat A, B, gray;
+        if (cn == 1) { cv::cvtColor(a, A, cv::COLOR_BGR2GRAY); cv::cvtColor(b, B, cv::COLOR_BGR2GRAY); }
+        else if (cn == 3) { A = a; B = b; }
+        else { cv::cvtColor(a, A, cv::COLOR_BGR2BGRA); cv::cvtColor(b, B, cv::COLOR_BGR2BGRA); }
+        cv::cvtColor(a, gray, cv::COLOR_BGR2GRAY);
+        std::vector<cv::Point2f> pts;
+        cv::goodFeaturesToTrack(gray, pts, 120, 0.01, 5);
+        for (int ww = 3; ww <= 9; ww++)
+            for (int wh : {3, 4, 7}) {
+                std::vector<cv::Point2f> next;
+                std::vector<cvl::Point2f> lnext;
+                std::vector<uchar> st, lst;
+                std::vector<float> er, ler;
+                cv::calcOpticalFlowPyrLK(A, B, pts, next, st, er, cv::Size(ww, wh), 2);
+                cvl::calcOpticalFlowPyrLK(toL(A), toL(B), toL(pts), lnext, lst, ler, cvl::Size(ww, wh), 2);
+                char nm[96];
+                std::snprintf(nm, sizeof(nm), "cn=%d win=%dx%d (W=%d)", cn, ww, wh, ww * cn);
+                record("LK small windows nextPts", nm, compare(cv::Mat(next).reshape(1), toC(cvl::Mat(lnext)).reshape(1)));
+                record("LK small windows status", nm, compare(cv::Mat(st), toC(cvl::Mat(lst))));
+                std::vector<float> e1, e2;
+                for (size_t i = 0; i < st.size() && i < lst.size(); i++)
+                    if (st[i]) { e1.push_back(er[i]); e2.push_back(ler[i]); }
+                record("LK small windows err", nm, compare(cv::Mat(e1), cv::Mat(e2)));
+            }
+    }
+}
+
+// OpenCV rejects windows smaller than 3x3; cvlite must do the same.
+VTEST(lk_invalid_window) {
+    cv::Mat a = cv::Mat::zeros(64, 64, CV_8U);
+    std::vector<cv::Point2f> pts{{32.f, 32.f}}, next;
+    std::vector<uchar> st;
+    std::vector<float> er;
+    bool ocvThrew = false, liteThrew = false;
+    try { cv::calcOpticalFlowPyrLK(a, a, pts, next, st, er, cv::Size(2, 5)); } catch (...) { ocvThrew = true; }
+    std::vector<cvl::Point2f> lnext;
+    try { cvl::calcOpticalFlowPyrLK(toL(a), toL(a), toL(pts), lnext, st, er, cvl::Size(2, 5)); } catch (...) { liteThrew = true; }
+    recordBool("LK invalid window", "win 2x5 throws", ocvThrew == liteThrew, ocvThrew == liteThrew,
+               std::string("OpenCV ") + (ocvThrew ? "threw" : "ok") + ", cvlite " + (liteThrew ? "threw" : "ok"));
+}

@@ -148,27 +148,30 @@ Android OpenCV는 LK의 레벨별 반복(`cv_hal_LKOpticalFlowLevel`)과 Scharr 
 - KleidiCV LK는 OpenCV LK와 **수치적으로 다른 구현**입니다: G·b를 float가 아닌 **int32 SIMD 레인**으로 누적(정확)한 뒤 레인별 float 변환·pairwise 합산, 보간 가중치는 `rintf`, `det = fma(xx,yy,-xy²)` 등 FMA 위치가 다름(SDK 바이너리 역어셈블로 확인), 실패점의 err/status 처리도 다름.
 - 레인 배치가 CPU에 따라 다릅니다: NEON(8픽셀 블록, lane=k&3, 마스크된 4픽셀 꼬리) / **SVE2**(VL/16 픽셀 청크, lane=k/2). KleidiCV처럼 런타임에 `HWCAP2_SVE2`와 벡터 길이로 선택합니다.
 - Scharr 미분은 KleidiCV가 영상 바깥 1픽셀 링(피라미드 border)을 실제로 읽음 → ROI 입력에서 OpenCV 일반 경로와 달라지는 점까지 재현.
-- 검증: 기본 49케이스 + 랜덤 88구성(win 3–41, 1/3/4채널, 레벨 0–5, 종료조건/flag 조합, 영상 밖으로 나가는 점) × CPU 3종(Cortex-A76 NEON, SVE2-128, SVE2-512) **전부 비트 동일**. x86(일반 경로)도 137구성 전부 동일.
+- 검증: 기본 49케이스 + 랜덤 88구성(win 3–41, 1/3/4채널, 레벨 0–5, 종료조건/flag 조합, 영상 밖으로 나가는 점) + 소형 윈도우 63구성(행 폭 W=3…36: 스칼라 경로/4픽셀 블록/마스크 꼬리/SVE2 부분 청크) × CPU 3종(Cortex-A76 NEON, SVE2-128, SVE2-512) **전부 비트 동일**(615케이스). x86(일반 경로)도 615케이스 전부 동일.
 - 매크로 `CVLITE_LK_KLEIDICV` (Android arm64 기본 1, 그 외 0). KleidiCV 없이 빌드한 OpenCV를 쓰는 ARM 앱이면 0으로 빌드하세요.
 
-### 5.4 성능 (x86-64, 1080p 8U, ms; OpenCV는 SIMD+IPP)
+### 5.4 성능 (x86-64, OpenCV 4.14 = SIMD+IPP+4스레드 vs cvlite)
 
-| 함수 | OpenCV 1스레드 | cvlite 1스레드 | OpenCV 4스레드 | cvlite 4스레드 |
-|---|---:|---:|---:|---:|
-| resize LINEAR ×0.5 | 0.147 | 0.218 | 0.072 | 0.211 |
-| resize AREA ×0.25 | 0.851 | 0.715 | 0.398 | 0.663 |
-| resize CUBIC ×0.6 | 1.535 | 4.439 | 1.196 | 3.350 |
-| GaussianBlur (8U 5×5 + 32F 7×7 등 합계) | 4.37 | 32.5 | 1.75 | 9.80 |
-| dilate (8U 5×5 ellipse + 3×3) | 0.85 | 1.59 | 0.51 | 1.07 |
-| goodFeaturesToTrack (max 500) | 21.1 | 47.9 | 19.4 | 30.0 |
-| calcOpticalFlowPyrLK (500점, 21×21, 3레벨) | 7.3 | 14.8 | 2.2 | 14.5 |
-| findHomography RANSAC (N=500, 이상치 30%) | 1.03 | 0.99 | 1.03 | 1.00 |
-| convertTo 8U→32F ×1/255 | 0.54 | 1.25 | 0.50 | 0.90 |
-| phaseCorrelate 320×240 (IPP off / on) | 4.15 / 2.14 | 4.09 | | |
-| floodFill | 1.06 | 1.37 | | |
+전체 표(87케이스, 함수별 상세·µs/point 포함): `docs/benchmark_x86_64.md` — `tests/bench_run.sh` + `tests/bench_report.py`로 재현. 모든 케이스에서 출력 동일 여부를 함께 검사(전부 동일).
 
-cvlite는 SIMD 없이 스칼라 C++(일부 함수만 스레드 분할)이므로 필터 계열은 2–7배 느리고, RANSAC·inv·phaseCorrelate·floodFill은 동급입니다. 결과를 바꾸지 않는 최적화(NEON 인트린식으로 같은 연산 순서 재현, LK 점 단위 병렬화)는 추후 적용 가능합니다.
+| 함수 | 1스레드 (cvlite/OpenCV) | 기본 스레드 | OpenCV IPP 끔 대비 (1스레드) |
+|---|---|---|---|
+| resize | 1.1x 느림 | 2.8x 느림 | 1.1x 느림 |
+| goodFeaturesToTrack | 1.5x 느림 | 1.3x 느림 | 1.5x 느림 |
+| **calcOpticalFlowPyrLK** | **2.0x 느림** (≈26 vs 13 µs/점, win21, 3레벨) | 2.5x 느림 | 2.0x 느림 |
+| findHomography (RANSAC) | 동일 | 동일 | 동일 |
+| Mat::convertTo | 2.0x 느림 | 2.0x 느림 | 2.0x 느림 |
+| Mat::inv | 1.8x 빠름 | 1.2x 빠름 | 1.9x 빠름 |
+| Mat 연산 | 2.4x 느림 | 2.6x 느림 | 2.5x 느림 |
+| GaussianBlur | 10.3x 느림 | 10.1x 느림 | 10.4x 느림 |
+| phaseCorrelate | 1.9x 느림 | 1.8x 느림 | 1.1x 빠름 |
+| floodFill | 동일 | 1.1x 느림 | 동일 |
+| bitwise_not/and/or | 1.9x 느림 | 1.9x 느림 | 1.7x 느림 |
+| dilate | 1.6x 느림 | 1.3x 느림 | 1.6x 느림 |
+| clone / zeros / ones | 1.4x 빠름 | 1.5x 빠름 | 1.4x 빠름 |
 
+해석: cvlite는 SIMD 인트린식 없는 스칼라 C++(컴파일러 자동 벡터화만)입니다. 연산량이 큰 필터 계열(GaussianBlur 8U는 OpenCV가 16bit 고정소수점을 SIMD로 처리)이 가장 크게 느리고, 메모리 대역폭이 지배하는 연산·소형 행렬(inv)·RANSAC은 동급 이상입니다. 결과를 바꾸지 않는 SIMD화(같은 연산 순서/레인 구조 유지)로 격차를 줄일 수 있습니다. 안드로이드 기기 속도는 `BENCH=1 tests/android_build.sh`로 만든 `cvlite_bench`를 `adb`로 실행해 측정해야 합니다(QEMU 시간은 무의미).
 
 ## 6. 알려진 차이 / 제한
 
