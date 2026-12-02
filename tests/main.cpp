@@ -175,6 +175,7 @@ bool benchEnabled() { return std::getenv("CVLITE_BENCH") != nullptr; }
 
 int main(int argc, char** argv) {
     std::string filter = argc > 1 ? argv[1] : "";
+    if (const char* th = std::getenv("CVLITE_REF_THREADS")) cv::setNumThreads(std::atoi(th));
     std::printf("OpenCV reference: %s\n", cv::getVersionString().c_str());
     std::printf("cv::useOptimized=%d  IPP=%d  threads=%d\n", (int)cv::useOptimized(), (int)cv::ipp::useIPP(), cv::getNumThreads());
     for (auto& t : vt::registry()) {
