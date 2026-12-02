@@ -718,7 +718,6 @@ public:
     Mat(const Mat& m, const Rect& roi);
     template <typename _Tp> explicit Mat(const std::vector<_Tp>& vec, bool copyData = false);
     template <typename _Tp> explicit Mat(const Point_<_Tp>& pt, bool copyData = true);
-    Mat(const MatExpr& e);
     ~Mat();
 
     Mat& operator=(const Mat& m);
@@ -969,7 +968,7 @@ public:
     Mat_(std::initializer_list<_Tp> list) : Mat((int)list.size(), 1, DataType<_Tp>::type) {
         std::copy(list.begin(), list.end(), (_Tp*)data);
     }
-    Mat_(const MatCommaInitializer_<_Tp>& commaInitializer);
+    explicit Mat_(const MatCommaInitializer_<_Tp>& commaInitializer);
 
     Mat_& operator=(const Mat& m) {
         if (m.empty()) { release(); flags = (flags & ~CV_MAT_TYPE_MASK) | DataType<_Tp>::type; return *this; }

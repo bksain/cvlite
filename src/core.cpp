@@ -173,7 +173,6 @@ Mat::Mat(const Mat& m, const Rect& roi) : size(&rows) {
     }
 }
 
-Mat::Mat(const MatExpr& e) : size(&rows) { copyHeader(e.a); }
 
 Mat::~Mat() {}
 
