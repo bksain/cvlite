@@ -17,7 +17,14 @@ version 4.14.0, which is licensed under the Apache License, Version 2.0:
                              all rights reserved.
     Third party copyrights are property of their respective owners.
 
+Portions of src/lkpyramid.cpp (the KleidiCV-compatible Lucas-Kanade tracker and Scharr
+derivative used on Android arm64) are derived from Arm KleidiCV 26.03
+(https://gitlab.arm.com/kleidi/kleidicv), licensed under the Apache License, Version 2.0:
+
+    SPDX-FileCopyrightText: 2024 - 2026 Arm Limited and/or its affiliates
+                            <open-source-office@arm.com>
+
 The algorithms were re-implemented (scalar C++, no SIMD/IPP/OpenCL/HAL) following the
 reference code paths of the files named in each source header, in order to reproduce
-OpenCV's numerical results. You may obtain a copy of the Apache License 2.0 at
-http://www.apache.org/licenses/LICENSE-2.0
+OpenCV's numerical results. A copy of the Apache License 2.0 is included in
+LICENSE-APACHE-2.0.txt (also at http://www.apache.org/licenses/LICENSE-2.0).
