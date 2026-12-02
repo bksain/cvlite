@@ -1107,8 +1107,15 @@ void copyMakeBorder(InputArray _src, OutputArray _dst, int top, int bottom, int 
             std::memcpy(dst.ptr(y + top + src.rows), dst.ptr(sy + top), dst.cols * esz);
         }
     } else {
-        uchar buf[64];
-        scalarToRawData(value, buf, type, 0);
+        // copymakeborder.cpp: for cn > 4 the scalar must be uniform and is unrolled from 1 channel
+        int cn = src.channels(), cn1 = cn;
+        if (cn > 4) {
+            CV_Assert(value[0] == value[1] && value[0] == value[2] && value[0] == value[3]);
+            cn1 = 1;
+        }
+        std::vector<uchar> bufv(esz + 64);
+        uchar* buf = bufv.data();
+        scalarToRawData(value, buf, CV_MAKETYPE(src.depth(), cn1), cn);
         for (int y = 0; y < dst.rows; y++) {
             uchar* d = dst.ptr(y);
             bool inside = y >= top && y < top + src.rows;
