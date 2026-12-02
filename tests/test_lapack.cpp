@@ -52,11 +52,11 @@ VTEST(lapack_invert) {
                     cv::Mat R;
                     double rr = cv::invert(A, R, method);
                     cvl::Mat L;
-                    bool rl = cvl::invert(toL(A), L, method);
+                    double rl = cvl::invert(toL(A), L, method);
                     char nm[96];
                     std::snprintf(nm, sizeof(nm), "%s %dx%d %s #%d", t == CV_32F ? "32F" : "64F", n, n, mname(method).c_str(), rep);
                     record("invert / Mat::inv", nm, compare(R, L), t == CV_32F ? 1e-3 : 1e-9);
-                    recordBool("invert (return)", nm, (rr != 0) == rl, true);
+                    recordBool("invert (return)", nm, rr == rl, rr == rl, std::to_string(rr) + " vs " + std::to_string(rl));
                 }
     // Mat::inv() operator form, the user-facing API
     for (int t : types) {
@@ -87,11 +87,11 @@ VTEST(lapack_invert) {
                 cv::Mat R;
                 double rr = cv::invert(A, R, method);
                 cvl::Mat L;
-                bool rl = cvl::invert(toL(A), L, method);
+                double rl = cvl::invert(toL(A), L, method);
                 char nm[64];
                 std::snprintf(nm, sizeof(nm), "singular %s %dx%d %s", t == CV_32F ? "32F" : "64F", n, n, mname(method).c_str());
                 record("invert / Mat::inv", nm, compare(R, L), t == CV_32F ? 1e-3 : 1e-9);
-                recordBool("invert (return)", nm, (rr != 0) == rl, true);
+                recordBool("invert (return)", nm, rr == rl, rr == rl, std::to_string(rr) + " vs " + std::to_string(rl));
             }
         }
     if (benchEnabled()) {

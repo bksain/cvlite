@@ -1051,7 +1051,7 @@ void bitwise_or(InputArray src1, InputArray src2, OutputArray dst, InputArray ma
 void bitwise_xor(InputArray src1, InputArray src2, OutputArray dst, InputArray mask = noArray());
 void bitwise_not(InputArray src, OutputArray dst, InputArray mask = noArray());
 
-bool invert(InputArray src, OutputArray dst, int flags = DECOMP_LU);
+double invert(InputArray src, OutputArray dst, int flags = DECOMP_LU);
 bool solve(InputArray src1, InputArray src2, OutputArray dst, int flags = DECOMP_LU);
 double determinant(InputArray mtx);
 bool eigen(InputArray src, OutputArray eigenvalues, OutputArray eigenvectors = noArray());

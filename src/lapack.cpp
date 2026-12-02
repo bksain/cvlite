@@ -867,7 +867,7 @@ static double invertImpl(InputArray _src, OutputArray _dst, int method) {
     return result;
 }
 
-bool invert(InputArray src, OutputArray dst, int method) { return invertImpl(src, dst, method) != 0; }
+double invert(InputArray src, OutputArray dst, int method) { return invertImpl(src, dst, method); }
 
 // ====================================================================================
 // solve
