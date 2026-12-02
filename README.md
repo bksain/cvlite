@@ -139,9 +139,17 @@ SDK의 정적 라이브러리와 cvlite를 같은 NDK clang으로 정적 링크�
 | findHomography inlier mask | 207 | 207 | (H는 ~1e-6 상대오차, FMA 패턴) |
 | GaussianBlur | 1,466 | 1,464 | KleidiCV `gaussian_blur`: 8U 11×11 σ=0 REPLICATE에서 ±1 |
 | resize | 4,982 | 4,313 | KleidiCV `resize`: **fx/fy를 지정하고 dsize가 반올림되는 경우(예: 83×57, fx=0.5) KleidiCV는 스케일을 크기 비(83/42)로 다시 계산** → 거의 모든 픽셀이 다름(최대 139). 짝수 크기는 동일. 일부 8U LINEAR ±1, 32F ×2 ~1.8e-7. 또한 Android SDK는 `resize` 16UC4 LINEAR에서 assertion 예외 |
-| calcOpticalFlowPyrLK | 49 | 2 | KleidiCV LK 트래커: 대부분 0.006–0.19 px, 드물게 다른 해로 수렴(수 px). 피라미드 생성(buildOpticalFlowPyramid)은 동일 |
+| **calcOpticalFlowPyrLK** | 49 + 88 랜덤 | **전부** | KleidiCV 호환 모드(아래)로 **비트 동일** (이전: 49 중 2) |
 
-**결론**: 같은 OpenCV 4.14라도 **안드로이드(KleidiCV) 결과 ≠ x86/일반 OpenCV 결과**입니다(resize, LK, 일부 GaussianBlur). cvlite는 현재 OpenCV 일반 경로(= x86, 플랫폼 독립 의미)를 재현합니다. 안드로이드 OpenCV와 비트 동일하게 하려면 ARM 빌드에서 위 함수들을 KleidiCV 알고리즘으로 대체하는 모드가 필요합니다(KleidiCV는 Apache-2.0 오픈소스).
+**결론**: 같은 OpenCV 4.14라도 **안드로이드(KleidiCV) 결과 ≠ x86/일반 OpenCV 결과**입니다(resize, LK, 일부 GaussianBlur).
+
+#### calcOpticalFlowPyrLK — KleidiCV 호환 모드 (Android arm64 기본값)
+Android OpenCV는 LK의 레벨별 반복(`cv_hal_LKOpticalFlowLevel`)과 Scharr 미분(`cv_hal_ScharrDeriv`)을 KleidiCV로 보냅니다. cvlite는 KleidiCV 26.03 소스(OpenCV가 고정한 MD5 `b85a745b…` 확인)를 포팅해 동일하게 계산합니다.
+- KleidiCV LK는 OpenCV LK와 **수치적으로 다른 구현**입니다: G·b를 float가 아닌 **int32 SIMD 레인**으로 누적(정확)한 뒤 레인별 float 변환·pairwise 합산, 보간 가중치는 `rintf`, `det = fma(xx,yy,-xy²)` 등 FMA 위치가 다름(SDK 바이너리 역어셈블로 확인), 실패점의 err/status 처리도 다름.
+- 레인 배치가 CPU에 따라 다릅니다: NEON(8픽셀 블록, lane=k&3, 마스크된 4픽셀 꼬리) / **SVE2**(VL/16 픽셀 청크, lane=k/2). KleidiCV처럼 런타임에 `HWCAP2_SVE2`와 벡터 길이로 선택합니다.
+- Scharr 미분은 KleidiCV가 영상 바깥 1픽셀 링(피라미드 border)을 실제로 읽음 → ROI 입력에서 OpenCV 일반 경로와 달라지는 점까지 재현.
+- 검증: 기본 49케이스 + 랜덤 88구성(win 3–41, 1/3/4채널, 레벨 0–5, 종료조건/flag 조합, 영상 밖으로 나가는 점) × CPU 3종(Cortex-A76 NEON, SVE2-128, SVE2-512) **전부 비트 동일**. x86(일반 경로)도 137구성 전부 동일.
+- 매크로 `CVLITE_LK_KLEIDICV` (Android arm64 기본 1, 그 외 0). KleidiCV 없이 빌드한 OpenCV를 쓰는 ARM 앱이면 0으로 빌드하세요.
 
 ### 5.4 성능 (x86-64, 1080p 8U, ms; OpenCV는 SIMD+IPP)
 
