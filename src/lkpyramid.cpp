@@ -198,11 +198,6 @@ const Variant& variant() {
 
 inline int roundFixed(int x, int bits) { return (x + (1 << (bits - 1))) >> bits; }
 
-// vqrshrn_n_s32 / svqrshrnb_n_s32: rounding shift right, saturating narrow to int16
-inline short qrshrn(int x, int n) {
-    long long r = ((long long)x + (1LL << (n - 1))) >> n;
-    return (short)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
-}
 
 struct Coeffs {
     short tl, tr, bl, br;
@@ -238,72 +233,82 @@ struct Ctx {
     const uchar* next;
     std::ptrdiff_t nextStride;
     int cn, ww, wh;
-    short* win;   // ww*wh*cn
-    short* swin;  // ww*wh*cn*2
+    short* win;  // ww*wh*cn  interpolated previous patch (scaled by 32)
+    short* gxw;  // ww*wh*cn  interpolated Scharr x
+    short* gyw;  // ww*wh*cn  interpolated Scharr y
+    int* tmp;    // 3*ww*cn scratch
 };
 
-// One window element: interpolate patch value + gradients (vector semantics), store them.
-inline void sampleElem(const Ctx& c, const uchar* p0, const uchar* p1, const short* s0, const short* s1, short* wrow, short* srow,
-                       int x, const Coeffs& k, short& gx, short& gy) {
-    const int cn = c.cn;
-    gx = qrshrn(s0[x * 2] * k.tl + s0[(x + cn) * 2] * k.tr + s1[x * 2] * k.bl + s1[(x + cn) * 2] * k.br, kFrac);
-    gy = qrshrn(s0[x * 2 + 1] * k.tl + s0[(x + cn) * 2 + 1] * k.tr + s1[x * 2 + 1] * k.bl + s1[(x + cn) * 2 + 1] * k.br, kFrac);
-    srow[x * 2] = gx;
-    srow[x * 2 + 1] = gy;
-    wrow[x] = qrshrn(p0[x] * k.tl + p0[x + cn] * k.tr + p1[x] * k.bl + p1[x + cn] * k.br, kFrac - 5);
+inline short qrshrn32(int x, int n) {  // exact for the value ranges used here (|x| < 2^27)
+    int r = (x + (1 << (n - 1))) >> n;
+    return (short)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+}
+
+// Adds the int32 products p[0..W) of one window row into the SIMD lanes exactly like KleidiCV.
+inline void laneAccumulate(const int* p, int W, const Variant& v, unsigned* lanes) {
+    if (!v.sve2) {
+        const int W4 = W & ~3;  // covered by the 8- and 4-pixel blocks: lane = idx & 3
+        for (int x = 0; x < W4; x += 4) {
+            lanes[0] += (unsigned)p[x];
+            lanes[1] += (unsigned)p[x + 1];
+            lanes[2] += (unsigned)p[x + 2];
+            lanes[3] += (unsigned)p[x + 3];
+        }
+        if (W4 < W) {  // masked overlapping tail at W-4 (only called for W > 4)
+            const int x0 = W - 4;
+            for (int t = 4 - (W - W4); t < 4; t++) lanes[t] += (unsigned)p[x0 + t];
+        }
+    } else {  // svmlalb/svmlalt: element k of a VL/16 chunk -> lane k/2
+        const int n16 = v.lanes32 * 2;
+        for (int x = 0; x < W; x += n16) {
+            const int nact = std::min(n16, W - x);
+            for (int t = 0; t < nact; t++) lanes[t >> 1] += (unsigned)p[x + t];
+        }
+    }
 }
 
 void samplePatch(const Ctx& c, int cx, int cy, const Coeffs& k, const Variant& v, float& xx, float& xy, float& yy) {
-    const int W = c.ww * c.cn;
+    const int W = c.ww * c.cn, cn = c.cn;
     unsigned lxx[64] = {0}, lxy[64] = {0}, lyy[64] = {0};
     float fxx = 0, fxy = 0, fyy = 0;
+    const bool scalarPath = !v.sve2 && W <= 4;  // NEON: no vector tail for tiny windows
+    int* pxx = c.tmp;
+    int* pxy = c.tmp + W;
+    int* pyy = c.tmp + 2 * W;
     for (int y = 0; y < c.wh; y++) {
-        const uchar* p0 = c.prev + (std::ptrdiff_t)(y + cy) * c.prevStride + (std::ptrdiff_t)cx * c.cn;
+        const uchar* p0 = c.prev + (std::ptrdiff_t)(y + cy) * c.prevStride + (std::ptrdiff_t)cx * cn;
         const uchar* p1 = p0 + c.prevStride;
-        const short* s0 = c.sch + (std::ptrdiff_t)(y + cy) * c.schStride + (std::ptrdiff_t)cx * c.cn * 2;
+        const short* s0 = c.sch + (std::ptrdiff_t)(y + cy) * c.schStride + (std::ptrdiff_t)cx * cn * 2;
         const short* s1 = s0 + c.schStride;
         short* wrow = c.win + (std::ptrdiff_t)y * W;
-        short* srow = c.swin + (std::ptrdiff_t)y * W * 2;
-        short gx, gy;
-        auto acc = [&](int lane) {
-            lxx[lane] += (unsigned)(gx * gx);
-            lxy[lane] += (unsigned)(gx * gy);
-            lyy[lane] += (unsigned)(gy * gy);
-        };
-        int x = 0;
-        if (!v.sve2) {
-            for (; W - x >= 8; x += 8)
-                for (int t = 0; t < 8; t++) { sampleElem(c, p0, p1, s0, s1, wrow, srow, x + t, k, gx, gy); acc(t & 3); }
-            for (; W - x >= 4; x += 4)
-                for (int t = 0; t < 4; t++) { sampleElem(c, p0, p1, s0, s1, wrow, srow, x + t, k, gx, gy); acc(t); }
-            if (x < W) {
-                if (W > 4) {  // accumulate_scharr4_tail + store_interpolated_4_pixels at W-4, masked lanes
-                    int rem = W - x, x0 = W - 4;
-                    for (int t = 0; t < 4; t++) {
-                        sampleElem(c, p0, p1, s0, s1, wrow, srow, x0 + t, k, gx, gy);
-                        if (t >= 4 - rem) acc(t);
-                    }
-                } else {  // scalar path, float accumulation, unsaturated rounding
-                    const int cn = c.cn;
-                    for (; x < W; x++) {
-                        int sx = roundFixed(s0[x * 2] * k.tl + s0[(x + cn) * 2] * k.tr + s1[x * 2] * k.bl + s1[(x + cn) * 2] * k.br, kFrac);
-                        int sy = roundFixed(s0[x * 2 + 1] * k.tl + s0[(x + cn) * 2 + 1] * k.tr + s1[x * 2 + 1] * k.bl + s1[(x + cn) * 2 + 1] * k.br, kFrac);
-                        srow[x * 2] = (short)sx;
-                        srow[x * 2 + 1] = (short)sy;
-                        fxx += (float)(sx * sx);
-                        fxy += (float)(sx * sy);
-                        fyy += (float)(sy * sy);
-                        wrow[x] = (short)roundFixed(p0[x] * k.tl + p0[x + cn] * k.tr + p1[x] * k.bl + p1[x + cn] * k.br, kFrac - 5);
-                    }
-                }
+        short* gx = c.gxw + (std::ptrdiff_t)y * W;
+        short* gy = c.gyw + (std::ptrdiff_t)y * W;
+        if (scalarPath) {  // accumulate_scharr_scalar / store_interpolated_pixel (unsaturated, float sums)
+            for (int x = 0; x < W; x++) {
+                int sx = roundFixed(s0[x * 2] * k.tl + s0[(x + cn) * 2] * k.tr + s1[x * 2] * k.bl + s1[(x + cn) * 2] * k.br, kFrac);
+                int sy = roundFixed(s0[x * 2 + 1] * k.tl + s0[(x + cn) * 2 + 1] * k.tr + s1[x * 2 + 1] * k.bl + s1[(x + cn) * 2 + 1] * k.br, kFrac);
+                gx[x] = (short)sx;
+                gy[x] = (short)sy;
+                fxx += (float)(sx * sx);
+                fxy += (float)(sx * sy);
+                fyy += (float)(sy * sy);
+                wrow[x] = (short)roundFixed(p0[x] * k.tl + p0[x + cn] * k.tr + p1[x] * k.bl + p1[x + cn] * k.br, kFrac - 5);
             }
-        } else {
-            const int n16 = v.lanes32 * 2;
-            for (; x < W; x += n16) {
-                int nact = std::min(n16, W - x);
-                for (int t = 0; t < nact; t++) { sampleElem(c, p0, p1, s0, s1, wrow, srow, x + t, k, gx, gy); acc(t / 2); }
-            }
+            continue;
         }
+        for (int x = 0; x < W; x++) {  // lerp + vqrshrn (vector semantics), vectorisable
+            wrow[x] = qrshrn32(p0[x] * k.tl + p0[x + cn] * k.tr + p1[x] * k.bl + p1[x + cn] * k.br, kFrac - 5);
+            gx[x] = qrshrn32(s0[x * 2] * k.tl + s0[(x + cn) * 2] * k.tr + s1[x * 2] * k.bl + s1[(x + cn) * 2] * k.br, kFrac);
+            gy[x] = qrshrn32(s0[x * 2 + 1] * k.tl + s0[(x + cn) * 2 + 1] * k.tr + s1[x * 2 + 1] * k.bl + s1[(x + cn) * 2 + 1] * k.br, kFrac);
+        }
+        for (int x = 0; x < W; x++) {
+            pxx[x] = gx[x] * gx[x];
+            pxy[x] = gx[x] * gy[x];
+            pyy[x] = gy[x] * gy[x];
+        }
+        laneAccumulate(pxx, W, v, lxx);
+        laneAccumulate(pxy, W, v, lxy);
+        laneAccumulate(pyy, W, v, lyy);
     }
     if (!v.sve2) {
         fxx += laneSum(lxx, 4);
@@ -323,43 +328,31 @@ void mismatch(const Ctx& c, int cx, int cy, const Coeffs& k, const Variant& v, f
     const int W = c.ww * c.cn, cn = c.cn;
     unsigned lx[64] = {0}, ly[64] = {0};
     float fx = 0, fy = 0;
+    const bool scalarPath = !v.sve2 && W <= 4;
+    int* px = c.tmp;
+    int* py = c.tmp + W;
     for (int y = 0; y < c.wh; y++) {
         const uchar* r0 = c.next + (std::ptrdiff_t)(y + cy) * c.nextStride + (std::ptrdiff_t)cx * cn;
         const uchar* r1 = r0 + c.nextStride;
         const short* wrow = c.win + (std::ptrdiff_t)y * W;
-        const short* srow = c.swin + (std::ptrdiff_t)y * W * 2;
-        auto vecAcc = [&](int x, int lane) {
-            short nxt = qrshrn(r0[x] * k.tl + r0[x + cn] * k.tr + r1[x] * k.bl + r1[x + cn] * k.br, kFrac - 5);
-            short diff = (short)(nxt - wrow[x]);  // vsub_s16: wraps
-            lx[lane] += (unsigned)(srow[x * 2] * diff);
-            ly[lane] += (unsigned)(srow[x * 2 + 1] * diff);
-        };
-        int x = 0;
-        if (!v.sve2) {
-            for (; W - x >= 8; x += 8)
-                for (int t = 0; t < 8; t++) vecAcc(x + t, t & 3);
-            for (; W - x >= 4; x += 4)
-                for (int t = 0; t < 4; t++) vecAcc(x + t, t);
-            if (x < W) {
-                if (W > 4) {
-                    int rem = W - x, x0 = W - 4;
-                    for (int t = 4 - rem; t < 4; t++) vecAcc(x0 + t, t);
-                } else {
-                    for (; x < W; x++) {
-                        int nxt = roundFixed(r0[x] * k.tl + r0[x + cn] * k.tr + r1[x] * k.bl + r1[x + cn] * k.br, kFrac - 5);
-                        int diff = nxt - wrow[x];
-                        fx += (float)(diff * srow[x * 2]);
-                        fy += (float)(diff * srow[x * 2 + 1]);
-                    }
-                }
+        const short* gx = c.gxw + (std::ptrdiff_t)y * W;
+        const short* gy = c.gyw + (std::ptrdiff_t)y * W;
+        if (scalarPath) {
+            for (int x = 0; x < W; x++) {
+                int nxt = roundFixed(r0[x] * k.tl + r0[x + cn] * k.tr + r1[x] * k.bl + r1[x + cn] * k.br, kFrac - 5);
+                int diff = nxt - wrow[x];
+                fx += (float)(diff * gx[x]);
+                fy += (float)(diff * gy[x]);
             }
-        } else {
-            const int n16 = v.lanes32 * 2;
-            for (; x < W; x += n16) {
-                int nact = std::min(n16, W - x);
-                for (int t = 0; t < nact; t++) vecAcc(x + t, t / 2);
-            }
+            continue;
         }
+        for (int x = 0; x < W; x++) {
+            short diff = (short)(qrshrn32(r0[x] * k.tl + r0[x + cn] * k.tr + r1[x] * k.bl + r1[x + cn] * k.br, kFrac - 5) - wrow[x]);
+            px[x] = gx[x] * diff;
+            py[x] = gy[x] * diff;
+        }
+        laneAccumulate(px, W, v, lx);
+        laneAccumulate(py, W, v, ly);
     }
     if (!v.sve2) {
         fx += laneSum(lx, 4);
@@ -399,6 +392,7 @@ bool kleidicvLevel(const Mat& I, const Mat& derivI, const Mat& J, const Point2f*
     const kcv::Variant& var = kcv::variant();
     const int ww = winSize.width, wh = winSize.height;
     std::vector<short> buf((size_t)ww * wh * cn * 3);
+    std::vector<int> tmp((size_t)ww * cn * 3 + 8);
     kcv::Ctx c;
     c.prev = I.ptr();
     c.prevStride = (std::ptrdiff_t)I.step.p[0];
@@ -410,7 +404,9 @@ bool kleidicvLevel(const Mat& I, const Mat& derivI, const Mat& J, const Point2f*
     c.ww = ww;
     c.wh = wh;
     c.win = buf.data();
-    c.swin = buf.data() + (size_t)ww * wh * cn;
+    c.gxw = buf.data() + (size_t)ww * wh * cn;
+    c.gyw = buf.data() + (size_t)ww * wh * cn * 2;
+    c.tmp = tmp.data();
 
     const float hw = (float)(ww - 1) * 0.5F, hh = (float)(wh - 1) * 0.5F;
     for (int i = 0; i < npoints; i++) {
@@ -504,7 +500,10 @@ void LKTracker::run(int begin, int end) const {
     std::vector<Point2f> prevPtsScaled(end - begin);
     int cn = I.channels(), cn2 = cn * 2;
     const int Wcn = winSize.width * cn;
-    std::vector<deriv_type> IWin((size_t)winSize.area() * cn), dIWin((size_t)winSize.area() * cn2);
+    std::vector<deriv_type> IWin((size_t)winSize.area() * cn);
+    // deinterleaved Ix / Iy windows and per-row scratch so the hot loops are plain array passes
+    std::vector<deriv_type> IxWin((size_t)winSize.area() * cn), IyWin((size_t)winSize.area() * cn), diffRow(Wcn + 8);
+    std::vector<int> pxRow(Wcn + 8), pyRow(Wcn + 8);
 
     const float lscale = (float)(1. / (1 << level));
     for (int ptidx = begin; ptidx < end; ptidx++) {
@@ -572,24 +571,23 @@ void LKTracker::run(int begin, int end) const {
             const uchar* src = Ibase + (std::ptrdiff_t)(y + iprevPt.y) * stepI + iprevPt.x * cn;
             const deriv_type* dsrc = dbase + (std::ptrdiff_t)(y + iprevPt.y) * dstep + iprevPt.x * cn2;
             deriv_type* Iptr = IWin.data() + (size_t)y * Wcn;
-            deriv_type* dIptr = dIWin.data() + (size_t)y * Wcn * 2;
 
-            int x = 0;
-            for (; x < Wcn; x++) {
-                int ival = descale(src[x] * iw00 + src[x + cn] * iw01 + src[x + stepI] * iw10 + src[x + stepI + cn] * iw11, W_BITS1 - 5);
-                const deriv_type* d = dsrc + x * 2;
-                int ixval = descale(d[0] * iw00 + d[cn2] * iw01 + d[dstep] * iw10 + d[dstep + cn2] * iw11, W_BITS1);
-                int iyval = descale(d[1] * iw00 + d[cn2 + 1] * iw01 + d[dstep + 1] * iw10 + d[dstep + cn2 + 1] * iw11, W_BITS1);
-                Iptr[x] = (short)ival;
-                dIptr[x * 2] = (short)ixval;
-                dIptr[x * 2 + 1] = (short)iyval;
+            deriv_type* Ixp = IxWin.data() + (size_t)y * Wcn;
+            deriv_type* Iyp = IyWin.data() + (size_t)y * Wcn;
+            const uchar* src1 = src + stepI;
+            const deriv_type* dsrc1 = dsrc + dstep;
+            for (int x = 0; x < Wcn; x++) {  // integer, vectorisable
+                Iptr[x] = (short)descale(src[x] * iw00 + src[x + cn] * iw01 + src1[x] * iw10 + src1[x + cn] * iw11, W_BITS1 - 5);
+                Ixp[x] = (short)descale(dsrc[x * 2] * iw00 + dsrc[x * 2 + cn2] * iw01 + dsrc1[x * 2] * iw10 + dsrc1[x * 2 + cn2] * iw11, W_BITS1);
+                Iyp[x] = (short)descale(dsrc[x * 2 + 1] * iw00 + dsrc[x * 2 + 1 + cn2] * iw01 + dsrc1[x * 2 + 1] * iw10 + dsrc1[x * 2 + 1 + cn2] * iw11,
+                                        W_BITS1);
             }
             // accumulation with the exact SIMD/scalar split of OpenCV
-            x = 0;
+            int x = 0;
             for (; x <= Wcn - VSTEP_A; x += VSTEP_A)
                 for (int k = 0; k < VSTEP_A; k++) {
                     int lane = k & 3;
-                    int ix = dIptr[(x + k) * 2], iy = dIptr[(x + k) * 2 + 1];
+                    int ix = Ixp[x + k], iy = Iyp[x + k];
 #if CVLITE_LK_NEON
                     qA11[lane] = qA11[lane] + (float)(ix * ix);
                     qA12[lane] = qA12[lane] + (float)(ix * iy);
@@ -602,7 +600,7 @@ void LKTracker::run(int begin, int end) const {
 #endif
                 }
             for (; x < Wcn; x++) {
-                int ixval = dIptr[x * 2], iyval = dIptr[x * 2 + 1];
+                int ixval = Ixp[x], iyval = Iyp[x];
                 iA11 += (float)(ixval * ixval);
                 iA12 += (float)(ixval * iyval);
                 iA22 += (float)(iyval * iyval);
@@ -659,41 +657,45 @@ void LKTracker::run(int begin, int end) const {
 
             for (int y = 0; y < winSize.height; y++) {
                 const uchar* Jptr = J.ptr() + (std::ptrdiff_t)(y + inextPt.y) * stepJ + inextPt.x * cn;
+                const uchar* Jptr1 = Jptr + stepJ;
                 const deriv_type* Iptr = IWin.data() + (size_t)y * Wcn;
-                const deriv_type* dIptr = dIWin.data() + (size_t)y * Wcn * 2;
-
+                const deriv_type* Ixp = IxWin.data() + (size_t)y * Wcn;
+                const deriv_type* Iyp = IyWin.data() + (size_t)y * Wcn;
+                short* dr = diffRow.data();
+                int* px = pxRow.data();
+                int* py = pyRow.data();
+                // pass 1/2: bilinear J sample - I  (int16, as v_pack/v_sub in OpenCV), products (int32)
+                for (int x = 0; x < Wcn; x++)
+                    dr[x] = (short)(descale(Jptr[x] * iw00 + Jptr[x + cn] * iw01 + Jptr1[x] * iw10 + Jptr1[x + cn] * iw11, W_BITS1 - 5) - Iptr[x]);
+                for (int x = 0; x < Wcn; x++) {
+                    px[x] = dr[x] * Ixp[x];
+                    py[x] = dr[x] * Iyp[x];
+                }
+                // pass 3: float lane accumulation in OpenCV's exact order (v_dotprod pairs x, x+4)
                 int x = 0;
                 for (; x <= Wcn - 8; x += 8) {
-                    int d[8];
-                    for (int k = 0; k < 8; k++) {
-                        int xx = x + k;
-                        d[k] = (short)(descale(Jptr[xx] * iw00 + Jptr[xx + cn] * iw01 + Jptr[xx + stepJ] * iw10 + Jptr[xx + stepJ + cn] * iw11,
-                                               W_BITS1 - 5) -
-                                       Iptr[xx]);
-                    }
-                    const deriv_type* g = dIptr + x * 2;  // Ix_k = g[2k], Iy_k = g[2k+1]
+                    const int* a = px + x;
+                    const int* b = py + x;
 #if CVLITE_LK_NEON
                     for (int k = 0; k < 4; k++) {
-                        qb0[k] = qb0[k] + (float)(d[k] * g[2 * k] + d[k + 4] * g[2 * (k + 4)]);
-                        qb1[k] = qb1[k] + (float)(d[k] * g[2 * k + 1] + d[k + 4] * g[2 * (k + 4) + 1]);
+                        qb0[k] = qb0[k] + (float)(a[k] + a[k + 4]);
+                        qb1[k] = qb1[k] + (float)(b[k] + b[k + 4]);
                     }
 #else
                     // qb0 = [Ix(0,4) Iy(0,4) Ix(1,5) Iy(1,5)], qb1 = [Ix(2,6) Iy(2,6) Ix(3,7) Iy(3,7)]
-                    qb0[0] = qb0[0] + (float)(d[0] * g[0] + d[4] * g[8]);
-                    qb0[1] = qb0[1] + (float)(d[0] * g[1] + d[4] * g[9]);
-                    qb0[2] = qb0[2] + (float)(d[1] * g[2] + d[5] * g[10]);
-                    qb0[3] = qb0[3] + (float)(d[1] * g[3] + d[5] * g[11]);
-                    qb1[0] = qb1[0] + (float)(d[2] * g[4] + d[6] * g[12]);
-                    qb1[1] = qb1[1] + (float)(d[2] * g[5] + d[6] * g[13]);
-                    qb1[2] = qb1[2] + (float)(d[3] * g[6] + d[7] * g[14]);
-                    qb1[3] = qb1[3] + (float)(d[3] * g[7] + d[7] * g[15]);
+                    qb0[0] = qb0[0] + (float)(a[0] + a[4]);
+                    qb0[1] = qb0[1] + (float)(b[0] + b[4]);
+                    qb0[2] = qb0[2] + (float)(a[1] + a[5]);
+                    qb0[3] = qb0[3] + (float)(b[1] + b[5]);
+                    qb1[0] = qb1[0] + (float)(a[2] + a[6]);
+                    qb1[1] = qb1[1] + (float)(b[2] + b[6]);
+                    qb1[2] = qb1[2] + (float)(a[3] + a[7]);
+                    qb1[3] = qb1[3] + (float)(b[3] + b[7]);
 #endif
                 }
                 for (; x < Wcn; x++) {
-                    int diff = descale(Jptr[x] * iw00 + Jptr[x + cn] * iw01 + Jptr[x + stepJ] * iw10 + Jptr[x + stepJ + cn] * iw11, W_BITS1 - 5) -
-                               Iptr[x];
-                    ib1 += (float)(diff * dIptr[x * 2]);
-                    ib2 += (float)(diff * dIptr[x * 2 + 1]);
+                    ib1 += (float)px[x];
+                    ib2 += (float)py[x];
                 }
             }
 #if CVLITE_LK_NEON

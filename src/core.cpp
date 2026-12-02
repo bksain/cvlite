@@ -335,6 +335,31 @@ void Mat::copyTo(OutputArray _dst) const {
     copyRows(src, dst);
 }
 
+// Masked element copy specialised on the element size (memory-bound, like OpenCV's copyMask).
+template <size_t ESZ> static void maskedCopyT(const uchar* s, const uchar* m, uchar* d, int w) {
+    for (int x = 0; x < w; x++)
+        if (m[x]) std::memcpy(d + x * ESZ, s + x * ESZ, ESZ);
+}
+static void maskedCopyRow(const uchar* s, const uchar* m, uchar* d, int w, size_t esz) {
+    switch (esz) {
+    case 1:
+        for (int x = 0; x < w; x++) d[x] = m[x] ? s[x] : d[x];
+        break;
+    case 2: maskedCopyT<2>(s, m, d, w); break;
+    case 3: maskedCopyT<3>(s, m, d, w); break;
+    case 4: maskedCopyT<4>(s, m, d, w); break;
+    case 6: maskedCopyT<6>(s, m, d, w); break;
+    case 8: maskedCopyT<8>(s, m, d, w); break;
+    case 12: maskedCopyT<12>(s, m, d, w); break;
+    case 16: maskedCopyT<16>(s, m, d, w); break;
+    case 24: maskedCopyT<24>(s, m, d, w); break;
+    case 32: maskedCopyT<32>(s, m, d, w); break;
+    default:
+        for (int x = 0; x < w; x++)
+            if (m[x]) std::memcpy(d + x * esz, s + x * esz, esz);
+    }
+}
+
 void Mat::copyTo(OutputArray _dst, InputArray _mask) const {
     Mat mask = _mask.getMat();
     if (!mask.data) {
@@ -355,13 +380,7 @@ void Mat::copyTo(OutputArray _dst, InputArray _mask) const {
     }
     size_t esz = colorMask ? elemSize1() : elemSize();
     int w = colorMask ? cols * cn : cols;
-    for (int y = 0; y < rows; y++) {
-        const uchar* s = src.ptr(y);
-        const uchar* m = mask.ptr(y);
-        uchar* d = dst.ptr(y);
-        for (int x = 0; x < w; x++)
-            if (m[x]) std::memcpy(d + x * esz, s + x * esz, esz);
-    }
+    for (int y = 0; y < rows; y++) maskedCopyRow(src.ptr(y), mask.ptr(y), dst.ptr(y), w, esz);
 }
 
 void scalarToRawData(const Scalar& s, void* _buf, int type, int unroll_to) {
@@ -404,15 +423,38 @@ Mat& Mat::setTo(InputArray _value, InputArray _mask) {
     scalarToRawData(s, scalar, type(), 0);
     bool colorMask = !mask.empty() && mask.channels() > 1;
     size_t esz1 = elemSize1();
-    for (int y = 0; y < rows; y++) {
-        uchar* d = ptr(y);
-        const uchar* m = mask.empty() ? nullptr : mask.ptr(y);
-        if (!m) {
-            for (int x = 0; x < cols; x++) std::memcpy(d + x * esz, scalar, esz);
-        } else if (!colorMask) {
-            for (int x = 0; x < cols; x++)
-                if (m[x]) std::memcpy(d + x * esz, scalar, esz);
+    const size_t rowBytes = (size_t)cols * esz;
+    bool uniformByte = true;  // pattern is one repeated byte -> memset
+    for (size_t i = 1; i < esz; i++) uniformByte &= scalar[i] == scalar[0];
+    std::vector<uchar> rowbuf;
+    if (!uniformByte) {  // one full row of the pattern, built by doubling
+        rowbuf.resize(rowBytes);
+        std::memcpy(rowbuf.data(), scalar, esz);
+        for (size_t filled = esz; filled < rowBytes;) {
+            size_t n = std::min(filled, rowBytes - filled);
+            std::memcpy(rowbuf.data() + filled, rowbuf.data(), n);
+            filled += n;
+        }
+    }
+    if (mask.empty()) {
+        if (isContinuous() && uniformByte) {
+            std::memset(data, scalar[0], rowBytes * rows);
         } else {
+            for (int y = 0; y < rows; y++) {
+                if (uniformByte) std::memset(ptr(y), scalar[0], rowBytes);
+                else std::memcpy(ptr(y), rowbuf.data(), rowBytes);
+            }
+        }
+    } else if (!colorMask) {
+        if (uniformByte) {  // maskedCopyRow needs a source row
+            rowbuf.assign(rowBytes, scalar[0]);
+        }
+        for (int y = 0; y < rows; y++) maskedCopyRow(rowbuf.data(), mask.ptr(y), ptr(y), cols, esz);
+    } else {
+        int cn = channels();
+        for (int y = 0; y < rows; y++) {
+            uchar* d = ptr(y);
+            const uchar* m = mask.ptr(y);
             for (int x = 0; x < cols * cn; x++)
                 if (m[x]) std::memcpy(d + x * esz1, scalar + (x % cn) * esz1, esz1);
         }
@@ -818,32 +860,22 @@ static void bitwiseOp(const _InputArray& _src1, const _InputArray& _src2, const 
     if (haveMask && reallocate) _dst.setTo(0.);
     Mat dst = _dst.getMat(), mask = _mask.getMat();
 
-    std::vector<uchar> rowbuf(src1.cols * esz);
+    const size_t n = (size_t)src1.cols * esz;
+    std::vector<uchar> rowbuf(haveMask ? n : 0), pattern(haveScalar ? n : 0);
+    for (size_t i = 0; i < pattern.size(); i++) pattern[i] = scbuf[i % esz];  // once per call
     for (int y = 0; y < src1.rows; y++) {
         const uchar* a = src1.ptr(y);
-        const uchar* b = haveScalar ? nullptr : src2.ptr(y);
+        const uchar* b = haveScalar ? pattern.data() : src2.ptr(y);
         uchar* d = haveMask ? rowbuf.data() : dst.ptr(y);
-        size_t n = src1.cols * esz;
-        for (size_t i = 0; i < n; i++) {
-            uchar bv = haveScalar ? scbuf[i % esz] : b[i];
-            uchar r;
-            switch (op) {
-            case OP_AND: r = a[i] & bv; break;
-            case OP_OR: r = a[i] | bv; break;
-            case OP_XOR: r = a[i] ^ bv; break;
-            default: r = (uchar)~a[i]; break;
-            }
-            d[i] = r;
+        switch (op) {  // plain byte loops: auto-vectorised
+        case OP_AND: for (size_t i = 0; i < n; i++) d[i] = a[i] & b[i]; break;
+        case OP_OR: for (size_t i = 0; i < n; i++) d[i] = a[i] | b[i]; break;
+        case OP_XOR: for (size_t i = 0; i < n; i++) d[i] = a[i] ^ b[i]; break;
+        default: for (size_t i = 0; i < n; i++) d[i] = (uchar)~a[i]; break;
         }
-        if (haveMask) {
-            const uchar* m = mask.ptr(y);
-            uchar* dd = dst.ptr(y);
-            for (int x = 0; x < src1.cols; x++)
-                if (m[x]) std::memcpy(dd + x * esz, rowbuf.data() + x * esz, esz);
-        }
+        if (haveMask) maskedCopyRow(rowbuf.data(), mask.ptr(y), dst.ptr(y), src1.cols, esz);
     }
-}
-}  // namespace
+}}  // namespace
 
 void bitwise_and(InputArray a, InputArray b, OutputArray c, InputArray mask) { bitwiseOp(a, b, c, mask, OP_AND); }
 void bitwise_or(InputArray a, InputArray b, OutputArray c, InputArray mask) { bitwiseOp(a, b, c, mask, OP_OR); }

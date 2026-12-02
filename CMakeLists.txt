@@ -8,7 +8,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(CVLITE_BUILD_TESTS "Build verification tests against a real OpenCV (needs OpenCV_DIR)" OFF)
-option(CVLITE_X86_FMA "x86-64: compile with -mfma so std::fma is a single instruction (needs an AVX2/FMA3 CPU)" ON)
+option(CVLITE_X86_FMA "x86-64: compile with -mavx2 -mfma (std::fma = 1 instruction, 256-bit integer SIMD; needs a Haswell+/Zen CPU)" ON)
 set(CVLITE_NAMESPACE "cv" CACHE STRING "C++ namespace of the library (default 'cv' = drop-in replacement)")
 # FP contraction must match how the reference OpenCV was compiled (see README "ARM"):
 #   off : x86 builds (OpenCV x86 binaries come from GCC/MSVC; cvlite models their FMA sites explicitly)
@@ -24,7 +24,7 @@ function(cvlite_configure_target tgt ns)
     # Bit-exactness: never let the compiler fuse a*b+c on its own (see private.hpp).
     target_compile_options(${tgt} PRIVATE -ffp-contract=${CVLITE_FP_CONTRACT} -fno-fast-math -Wall -Wno-unused-function)
     if(CVLITE_X86_FMA AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
-      target_compile_options(${tgt} PRIVATE -mfma)
+      target_compile_options(${tgt} PRIVATE -mavx2 -mfma)
     endif()
   elseif(MSVC)
     target_compile_options(${tgt} PRIVATE /fp:precise)
