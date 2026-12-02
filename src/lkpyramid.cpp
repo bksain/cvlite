@@ -13,8 +13,29 @@
 // the NEON one on ARM (CVLITE_LK_NEON).
 #include "cvlite/video.hpp"
 #include "cvlite/private.hpp"
+#include "cvlite/detail_filter.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <vector>
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+#include <sys/auxv.h>
+#include <sys/prctl.h>
+#endif
+
+// Android (arm64) builds of OpenCV 4.11+ route the per-level LK iteration to Arm KleidiCV
+// through the cv_hal_LKOpticalFlowLevel hook (official SDK: KleidiCV 26.03).  KleidiCV's
+// tracker is a different implementation (integer accumulators, rintf weights, different FMA
+// placement), so to reproduce Android OpenCV bit-for-bit cvlite contains a port of it.
+//   CVLITE_LK_KLEIDICV=1 : use the KleidiCV-compatible tracker (default on Android arm64)
+//   CVLITE_LK_KLEIDICV=0 : use OpenCV's own tracker (x86, Linux, iOS, OpenCV without KleidiCV)
+#ifndef CVLITE_LK_KLEIDICV
+#if defined(__ANDROID__) && defined(__aarch64__)
+#define CVLITE_LK_KLEIDICV 1
+#else
+#define CVLITE_LK_KLEIDICV 0
+#endif
+#endif
 
 #ifndef CVLITE_LK_NEON
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
@@ -63,6 +84,31 @@ void calcScharrDeriv(const Mat& src, Mat& dst) {
     std::vector<deriv_type> buf((cols + 2) * cn * 2);
     deriv_type* trow0 = buf.data() + cn;
     deriv_type* trow1 = trow0 + (cols + 2) * cn;
+#if CVLITE_LK_KLEIDICV
+    // Android OpenCV: cv_hal_ScharrDeriv -> KleidiCV scharr_interleaved on the (w+2)x(h+2) area
+    // starting at (-1,-1): it reads the real pixels of the 1-pixel ring around the image (always
+    // present: OpenCV only calls this on pyramid levels embedded in a winSize border) instead of
+    // reflecting inside the image.  Identical for REFLECT_101 borders, different for ROI inputs
+    // whose parent image provides the border.  (scharr_interleaved_is_implemented: 1..4 channels)
+    if (cn <= 4) {
+        const std::ptrdiff_t sstep = (std::ptrdiff_t)src.step.p[0];
+        for (int y = 0; y < rows; y++) {
+            const uchar* srow1 = src.ptr<uchar>(y);
+            const uchar* srow0 = srow1 - sstep;
+            const uchar* srow2 = srow1 + sstep;
+            deriv_type* drow = dst.ptr<deriv_type>(y);
+            for (int x = -cn; x < colsn + cn; x++) {
+                trow0[x] = (deriv_type)((srow0[x] + srow2[x]) * 3 + srow1[x] * 10);
+                trow1[x] = (deriv_type)(srow2[x] - srow0[x]);
+            }
+            for (int x = 0; x < colsn; x++) {
+                drow[x * 2] = (deriv_type)(trow0[x + cn] - trow0[x - cn]);
+                drow[x * 2 + 1] = (deriv_type)((trow1[x + cn] + trow1[x - cn]) * 3 + trow1[x] * 10);
+            }
+        }
+        return;
+    }
+#endif
     for (int y = 0; y < rows; y++) {
         const uchar* srow0 = src.ptr<uchar>(y > 0 ? y - 1 : rows > 1 ? 1 : 0);
         const uchar* srow1 = src.ptr<uchar>(y);
@@ -90,6 +136,346 @@ void calcScharrDeriv(const Mat& src, Mat& dst) {
     }
 }
 
+#if CVLITE_LK_KLEIDICV
+// =====================================================================================
+// Port of KleidiCV 26.03 kleidicv/src/analysis/standalone_lucas_kanade_alg_{common.h,neon.cpp,sc.h}
+// (Apache-2.0, Arm Limited), the code behind cv_hal_LKOpticalFlowLevel in Android OpenCV.
+//
+// Numerics reproduced exactly:
+//  * patch / gradient samples: 14-bit fixed-point bilinear weights from rintf(), saturating
+//    rounding narrow (vqrshrn / svqrshrnb) to int16;
+//  * G and b are accumulated as *int32* SIMD lanes (exact, wrapping), each lane is converted to
+//    float and the lanes are summed pairwise (vaddvq_f32 / FADDV tree);
+//      NEON : 8-pixel blocks -> lane = k & 3, 4-pixel block -> lane = k, masked overlapping tail
+//             over the last 4 pixels, scalar float path when width*cn <= 4;
+//      SVE2 : VL/16-pixel chunks, lane = k / 2 (svmlalb/svmlalt), predicated partial chunk;
+//  * the float formulas with the FMA placement clang (NDK r27, -ffp-contract=on) produced in the
+//    shipped binary (verified by disassembling libkleidicv.a):
+//      det    = fma(xx, yy, -(xy*xy))
+//      minEig = ((yy + xx) - sqrt(fma(4, xy*xy, (xx-yy)^2))) / (2*w*h)
+//      vx     = fma(xy, dy, -(yy*dx)) * invdet,   vy = fma(xy, dx, -(xx*dy)) * invdet
+//      stop   = (double)fma(vx, vx, vy*vy) <= eps
+//  * KleidiCV status / err semantics (err is written at every level, status only on failure).
+// The variant is chosen at run time like KleidiCV does: SVE2 if HWCAP2_SVE2, else NEON.
+// =====================================================================================
+namespace kcv {
+
+constexpr int kFrac = 14;
+constexpr float kDescale = 1.0F / (1 << 20);
+
+struct Variant {
+    bool sve2 = false;
+    int lanes32 = 4;  // int32 lanes of one SVE vector (VL bits / 32)
+};
+
+Variant detectVariant() {
+    Variant v;
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+    if (getauxval(AT_HWCAP2) & (1UL << 1)) {  // HWCAP2_SVE2, as kleidicv::is_sve2_supported()
+        long vl = prctl(51 /* PR_SVE_GET_VL */);
+        if (vl > 0) {
+            v.sve2 = true;
+            v.lanes32 = (int)((vl & 0xffff) / 4);
+        }
+    }
+#endif
+    // Test hook: CVLITE_KLEIDICV_VARIANT=neon | sve2-128 | sve2-256 | sve2-512
+    if (const char* e = std::getenv("CVLITE_KLEIDICV_VARIANT")) {
+        if (!std::strcmp(e, "neon")) v.sve2 = false;
+        else if (!std::strncmp(e, "sve2-", 5)) {
+            v.sve2 = true;
+            v.lanes32 = std::atoi(e + 5) / 32;
+        }
+    }
+    if (v.lanes32 < 4) v.lanes32 = 4;
+    return v;
+}
+
+const Variant& variant() {
+    static const Variant v = detectVariant();
+    return v;
+}
+
+inline int roundFixed(int x, int bits) { return (x + (1 << (bits - 1))) >> bits; }
+
+// vqrshrn_n_s32 / svqrshrnb_n_s32: rounding shift right, saturating narrow to int16
+inline short qrshrn(int x, int n) {
+    long long r = ((long long)x + (1LL << (n - 1))) >> n;
+    return (short)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+}
+
+struct Coeffs {
+    short tl, tr, bl, br;
+};
+
+inline Coeffs lerpParams(float x, float y) {
+    Coeffs c;
+    c.tl = (short)rintf((1.0F - x) * (1.0F - y) * (float)(1 << kFrac));
+    c.tr = (short)rintf(x * (1.0F - y) * (float)(1 << kFrac));
+    c.bl = (short)rintf((1.0F - x) * y * (float)(1 << kFrac));
+    c.br = (short)((1 << kFrac) - c.tl - c.tr - c.bl);
+    return c;
+}
+
+inline bool outOfBounds(int x, int y, int width, int height, int ww, int wh) {
+    return x < -ww || x >= width || y < -wh || y >= height;
+}
+
+// NEON vaddvq_f32 (faddp, faddp) and SVE FADDV: recursive pairwise sum of lane floats.
+inline float laneSum(const unsigned* lanes, int n) {
+    if (n == 1) return (float)(int)lanes[0];
+    int h = n / 2;
+    float lo = laneSum(lanes, h);
+    float hi = laneSum(lanes + h, n - h);
+    return lo + hi;
+}
+
+struct Ctx {
+    const uchar* prev;
+    std::ptrdiff_t prevStride;
+    const short* sch;
+    std::ptrdiff_t schStride;  // in elements
+    const uchar* next;
+    std::ptrdiff_t nextStride;
+    int cn, ww, wh;
+    short* win;   // ww*wh*cn
+    short* swin;  // ww*wh*cn*2
+};
+
+// One window element: interpolate patch value + gradients (vector semantics), store them.
+inline void sampleElem(const Ctx& c, const uchar* p0, const uchar* p1, const short* s0, const short* s1, short* wrow, short* srow,
+                       int x, const Coeffs& k, short& gx, short& gy) {
+    const int cn = c.cn;
+    gx = qrshrn(s0[x * 2] * k.tl + s0[(x + cn) * 2] * k.tr + s1[x * 2] * k.bl + s1[(x + cn) * 2] * k.br, kFrac);
+    gy = qrshrn(s0[x * 2 + 1] * k.tl + s0[(x + cn) * 2 + 1] * k.tr + s1[x * 2 + 1] * k.bl + s1[(x + cn) * 2 + 1] * k.br, kFrac);
+    srow[x * 2] = gx;
+    srow[x * 2 + 1] = gy;
+    wrow[x] = qrshrn(p0[x] * k.tl + p0[x + cn] * k.tr + p1[x] * k.bl + p1[x + cn] * k.br, kFrac - 5);
+}
+
+void samplePatch(const Ctx& c, int cx, int cy, const Coeffs& k, const Variant& v, float& xx, float& xy, float& yy) {
+    const int W = c.ww * c.cn;
+    unsigned lxx[64] = {0}, lxy[64] = {0}, lyy[64] = {0};
+    float fxx = 0, fxy = 0, fyy = 0;
+    for (int y = 0; y < c.wh; y++) {
+        const uchar* p0 = c.prev + (std::ptrdiff_t)(y + cy) * c.prevStride + (std::ptrdiff_t)cx * c.cn;
+        const uchar* p1 = p0 + c.prevStride;
+        const short* s0 = c.sch + (std::ptrdiff_t)(y + cy) * c.schStride + (std::ptrdiff_t)cx * c.cn * 2;
+        const short* s1 = s0 + c.schStride;
+        short* wrow = c.win + (std::ptrdiff_t)y * W;
+        short* srow = c.swin + (std::ptrdiff_t)y * W * 2;
+        short gx, gy;
+        auto acc = [&](int lane) {
+            lxx[lane] += (unsigned)(gx * gx);
+            lxy[lane] += (unsigned)(gx * gy);
+            lyy[lane] += (unsigned)(gy * gy);
+        };
+        int x = 0;
+        if (!v.sve2) {
+            for (; W - x >= 8; x += 8)
+                for (int t = 0; t < 8; t++) { sampleElem(c, p0, p1, s0, s1, wrow, srow, x + t, k, gx, gy); acc(t & 3); }
+            for (; W - x >= 4; x += 4)
+                for (int t = 0; t < 4; t++) { sampleElem(c, p0, p1, s0, s1, wrow, srow, x + t, k, gx, gy); acc(t); }
+            if (x < W) {
+                if (W > 4) {  // accumulate_scharr4_tail + store_interpolated_4_pixels at W-4, masked lanes
+                    int rem = W - x, x0 = W - 4;
+                    for (int t = 0; t < 4; t++) {
+                        sampleElem(c, p0, p1, s0, s1, wrow, srow, x0 + t, k, gx, gy);
+                        if (t >= 4 - rem) acc(t);
+                    }
+                } else {  // scalar path, float accumulation, unsaturated rounding
+                    const int cn = c.cn;
+                    for (; x < W; x++) {
+                        int sx = roundFixed(s0[x * 2] * k.tl + s0[(x + cn) * 2] * k.tr + s1[x * 2] * k.bl + s1[(x + cn) * 2] * k.br, kFrac);
+                        int sy = roundFixed(s0[x * 2 + 1] * k.tl + s0[(x + cn) * 2 + 1] * k.tr + s1[x * 2 + 1] * k.bl + s1[(x + cn) * 2 + 1] * k.br, kFrac);
+                        srow[x * 2] = (short)sx;
+                        srow[x * 2 + 1] = (short)sy;
+                        fxx += (float)(sx * sx);
+                        fxy += (float)(sx * sy);
+                        fyy += (float)(sy * sy);
+                        wrow[x] = (short)roundFixed(p0[x] * k.tl + p0[x + cn] * k.tr + p1[x] * k.bl + p1[x + cn] * k.br, kFrac - 5);
+                    }
+                }
+            }
+        } else {
+            const int n16 = v.lanes32 * 2;
+            for (; x < W; x += n16) {
+                int nact = std::min(n16, W - x);
+                for (int t = 0; t < nact; t++) { sampleElem(c, p0, p1, s0, s1, wrow, srow, x + t, k, gx, gy); acc(t / 2); }
+            }
+        }
+    }
+    if (!v.sve2) {
+        fxx += laneSum(lxx, 4);
+        fxy += laneSum(lxy, 4);
+        fyy += laneSum(lyy, 4);
+        xx = fxx * kDescale;
+        xy = fxy * kDescale;
+        yy = fyy * kDescale;
+    } else {
+        xx = laneSum(lxx, v.lanes32) * kDescale;
+        xy = laneSum(lxy, v.lanes32) * kDescale;
+        yy = laneSum(lyy, v.lanes32) * kDescale;
+    }
+}
+
+void mismatch(const Ctx& c, int cx, int cy, const Coeffs& k, const Variant& v, float& dx, float& dy) {
+    const int W = c.ww * c.cn, cn = c.cn;
+    unsigned lx[64] = {0}, ly[64] = {0};
+    float fx = 0, fy = 0;
+    for (int y = 0; y < c.wh; y++) {
+        const uchar* r0 = c.next + (std::ptrdiff_t)(y + cy) * c.nextStride + (std::ptrdiff_t)cx * cn;
+        const uchar* r1 = r0 + c.nextStride;
+        const short* wrow = c.win + (std::ptrdiff_t)y * W;
+        const short* srow = c.swin + (std::ptrdiff_t)y * W * 2;
+        auto vecAcc = [&](int x, int lane) {
+            short nxt = qrshrn(r0[x] * k.tl + r0[x + cn] * k.tr + r1[x] * k.bl + r1[x + cn] * k.br, kFrac - 5);
+            short diff = (short)(nxt - wrow[x]);  // vsub_s16: wraps
+            lx[lane] += (unsigned)(srow[x * 2] * diff);
+            ly[lane] += (unsigned)(srow[x * 2 + 1] * diff);
+        };
+        int x = 0;
+        if (!v.sve2) {
+            for (; W - x >= 8; x += 8)
+                for (int t = 0; t < 8; t++) vecAcc(x + t, t & 3);
+            for (; W - x >= 4; x += 4)
+                for (int t = 0; t < 4; t++) vecAcc(x + t, t);
+            if (x < W) {
+                if (W > 4) {
+                    int rem = W - x, x0 = W - 4;
+                    for (int t = 4 - rem; t < 4; t++) vecAcc(x0 + t, t);
+                } else {
+                    for (; x < W; x++) {
+                        int nxt = roundFixed(r0[x] * k.tl + r0[x + cn] * k.tr + r1[x] * k.bl + r1[x + cn] * k.br, kFrac - 5);
+                        int diff = nxt - wrow[x];
+                        fx += (float)(diff * srow[x * 2]);
+                        fy += (float)(diff * srow[x * 2 + 1]);
+                    }
+                }
+            }
+        } else {
+            const int n16 = v.lanes32 * 2;
+            for (; x < W; x += n16) {
+                int nact = std::min(n16, W - x);
+                for (int t = 0; t < nact; t++) vecAcc(x + t, t / 2);
+            }
+        }
+    }
+    if (!v.sve2) {
+        fx += laneSum(lx, 4);
+        fy += laneSum(ly, 4);
+        dx = fx * kDescale;
+        dy = fy * kDescale;
+    } else {
+        dx = laneSum(lx, v.lanes32) * kDescale;
+        dy = laneSum(ly, v.lanes32) * kDescale;
+    }
+}
+
+float photometricError(const Ctx& c, int cx, int cy, const Coeffs& k) {
+    const int W = c.ww * c.cn, cn = c.cn;
+    float errval = 0;
+    for (int y = 0; y < c.wh; y++) {
+        const short* wrow = c.win + (std::ptrdiff_t)y * W;
+        const uchar* r0 = c.next + (std::ptrdiff_t)(y + cy) * c.nextStride + (std::ptrdiff_t)cx * cn;
+        const uchar* r1 = r0 + c.nextStride;
+        for (int x = 0; x < W; x++) {
+            int diff = roundFixed(r0[x] * k.tl + r0[x + cn] * k.tr + r1[x] * k.bl + r1[x + cn] * k.br, kFrac - 5) - wrow[x];
+            errval += std::fabs((float)diff);
+        }
+    }
+    return errval * 1.0F / (float)(32L * c.ww * cn * c.wh);
+}
+
+}  // namespace kcv
+
+// Returns false when KleidiCV would reject the arguments (OpenCV then runs its own code).
+bool kleidicvLevel(const Mat& I, const Mat& derivI, const Mat& J, const Point2f* prevPts, Point2f* nextPts, int npoints,
+                   uchar* status, float* err, Size winSize, int termCount, double termEps, bool getMinEig, float minEigThr) {
+    const int width = I.cols, height = I.rows, cn = I.channels();
+    if (width <= 0 || height <= 0 || cn <= 0 || winSize.width <= 0 || winSize.height <= 0) return false;
+    if (cn > 4 || winSize.width > 2047 || winSize.height > 2047) return false;
+
+    const kcv::Variant& var = kcv::variant();
+    const int ww = winSize.width, wh = winSize.height;
+    std::vector<short> buf((size_t)ww * wh * cn * 3);
+    kcv::Ctx c;
+    c.prev = I.ptr();
+    c.prevStride = (std::ptrdiff_t)I.step.p[0];
+    c.sch = derivI.ptr<short>();
+    c.schStride = (std::ptrdiff_t)(derivI.step.p[0] / sizeof(short));
+    c.next = J.ptr();
+    c.nextStride = (std::ptrdiff_t)J.step.p[0];
+    c.cn = cn;
+    c.ww = ww;
+    c.wh = wh;
+    c.win = buf.data();
+    c.swin = buf.data() + (size_t)ww * wh * cn;
+
+    const float hw = (float)(ww - 1) * 0.5F, hh = (float)(wh - 1) * 0.5F;
+    for (int i = 0; i < npoints; i++) {
+        const float px = prevPts[i].x - hw, py = prevPts[i].y - hh;
+        const int pxi = (int)std::floor(px), pyi = (int)std::floor(py);
+        if (kcv::outOfBounds(pxi, pyi, width, height, ww, wh)) {
+            if (status) status[i] = 0;
+            continue;
+        }
+        float xx, xy, yy;
+        kcv::samplePatch(c, pxi, pyi, kcv::lerpParams(px - (float)pxi, py - (float)pyi), var, xx, xy, yy);
+        const float det = std::fma(xx, yy, -(xy * xy));
+        const float t = xx - yy;
+        const float minEig = ((yy + xx) - std::sqrt(std::fma(4.0F, xy * xy, t * t))) / (float)(2 * ww * wh);
+        if (err && getMinEig) err[i] = minEig;
+        if (minEig < minEigThr || det < FLT_EPSILON) {
+            if (status) status[i] = 0;
+            continue;
+        }
+        const float invdet = 1.0F / det;
+
+        float nx = nextPts[i].x - hw, ny = nextPts[i].y - hh;
+        float pvx = 0, pvy = 0;
+        bool ok = true;
+        for (int j = 0; j < termCount; j++) {
+            const int nxi = (int)std::floor(nx), nyi = (int)std::floor(ny);
+            if (kcv::outOfBounds(nxi, nyi, width, height, ww, wh)) {
+                ok = false;
+                break;
+            }
+            float dx, dy;
+            kcv::mismatch(c, nxi, nyi, kcv::lerpParams(nx - (float)nxi, ny - (float)nyi), var, dx, dy);
+            const float vx = std::fma(xy, dy, yy * -dx) * invdet;
+            const float vy = std::fma(xy, dx, xx * -dy) * invdet;
+            nx += vx;
+            ny += vy;
+            nextPts[i].x = nx + hw;
+            nextPts[i].y = ny + hh;
+            if ((double)std::fma(vx, vx, vy * vy) <= termEps) break;
+            if (j != 0 && std::fabs(vx + pvx) < 0.01F && std::fabs(vy + pvy) < 0.01F) {
+                nextPts[i].x -= vx * 0.5F;
+                nextPts[i].y -= vy * 0.5F;
+                break;
+            }
+            pvx = vx;
+            pvy = vy;
+        }
+        if (!ok) {
+            if (status) status[i] = 0;
+            continue;
+        }
+        if (!status || status[i]) {
+            const float fx = nextPts[i].x - hw, fy = nextPts[i].y - hh;
+            const int fxi = (int)std::floor(fx), fyi = (int)std::floor(fy);
+            if (kcv::outOfBounds(fxi, fyi, width, height, ww, wh)) {
+                if (status) status[i] = 0;
+            } else if (err && !getMinEig) {
+                err[i] = kcv::photometricError(c, fxi, fyi, kcv::lerpParams(fx - (float)fxi, fy - (float)fyi));
+            }
+        }
+    }
+    return true;
+}
+#endif  // CVLITE_LK_KLEIDICV
+
 struct LKTracker {
     const Mat* prevImg;
     const Mat* prevDeriv;
@@ -103,10 +489,10 @@ struct LKTracker {
     int level, maxLevel, flags;
     float minEigThreshold;
 
-    void run(int npoints) const;
+    void run(int begin, int end) const;
 };
 
-void LKTracker::run(int npoints) const {
+void LKTracker::run(int begin, int end) const {
     const int W_BITS = 14, W_BITS1 = 14;
     const float FLT_SCALE = 1.f / (1 << 20);
 
@@ -115,13 +501,13 @@ void LKTracker::run(int npoints) const {
     const Mat& J = *nextImg;
     const Mat& derivI = *prevDeriv;
 
-    std::vector<Point2f> prevPtsScaled(npoints);
+    std::vector<Point2f> prevPtsScaled(end - begin);
     int cn = I.channels(), cn2 = cn * 2;
     const int Wcn = winSize.width * cn;
     std::vector<deriv_type> IWin((size_t)winSize.area() * cn), dIWin((size_t)winSize.area() * cn2);
 
     const float lscale = (float)(1. / (1 << level));
-    for (int ptidx = 0; ptidx < npoints; ptidx++) {
+    for (int ptidx = begin; ptidx < end; ptidx++) {
         Point2f prevPt(prevPts[ptidx].x * lscale, prevPts[ptidx].y * lscale);
         Point2f nextPt;
         if (level == maxLevel) {
@@ -132,15 +518,23 @@ void LKTracker::run(int npoints) const {
         } else
             nextPt = Point2f(nextPts[ptidx].x * 2.f, nextPts[ptidx].y * 2.f);
         nextPts[ptidx] = nextPt;
-        prevPtsScaled[ptidx] = prevPt;
+        prevPtsScaled[ptidx - begin] = prevPt;
     }
+
+#if CVLITE_LK_KLEIDICV
+    // CALL_HAL(LKOpticalFlowLevel, ...) in OpenCV: on success the rest of the invoker is skipped.
+    if (kleidicvLevel(I, derivI, J, prevPtsScaled.data(), nextPts + begin, end - begin, level == 0 ? status + begin : nullptr,
+                      err ? err + begin : nullptr, winSize, criteria.maxCount, criteria.epsilon,
+                      (flags & OPTFLOW_LK_GET_MIN_EIGENVALS) != 0, minEigThreshold))
+        return;
+#endif
 
     int dstep = (int)(derivI.step.p[0] / derivI.elemSize1());
     int stepI = (int)(I.step.p[0] / I.elemSize1());
     int stepJ = (int)(J.step.p[0] / J.elemSize1());
 
-    for (int ptidx = 0; ptidx < npoints; ptidx++) {
-        Point2f prevPt = prevPtsScaled[ptidx];
+    for (int ptidx = begin; ptidx < end; ptidx++) {
+        Point2f prevPt = prevPtsScaled[ptidx - begin];
         Point iprevPt, inextPt;
         prevPt.x -= halfWin.x;
         prevPt.y -= halfWin.y;
@@ -570,7 +964,8 @@ void calcOpticalFlowPyrLK(InputArray _prevImg, InputArray _nextImg, InputArray _
         t.maxLevel = maxLevel;
         t.flags = flags;
         t.minEigThreshold = (float)minEigThreshold;
-        t.run(npoints);
+        // Points are independent (OpenCV uses parallel_for_ over points as well).
+        detail::parallelFor(0, npoints, 16, [&](int a, int b) { t.run(a, b); });
     }
 }
 
