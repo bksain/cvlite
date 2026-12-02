@@ -126,9 +126,24 @@ IPP 때문에 비트 동일이 불가능한 항목(OpenCV가 x86에서만 Intel 
 
 **발견 사항**: ARM의 OpenCV는 clang 기본값(`-ffp-contract=on`)으로 `a*b+c`를 FMA로 합쳐 컴파일됩니다. cvlite도 ARM에서 `-DCVLITE_FP_CONTRACT=on`으로 빌드해야 하며, 이것만으로 불일치가 2,145 → 699건으로 줄었습니다(위 표). 또한 **OpenCV 자체도 x86과 ARM의 float 결과가 서로 다릅니다** — "같은 출력"은 대상 플랫폼별로 정의해야 합니다.
 
-**미검증**: 공식 OpenCV Android SDK(arm64-v8a)는 carotene 외에 **KleidiCV 26.03 HAL**을 포함하며, `convertScale`(convertTo), `gaussian_blur`, `morphology`(dilate), `resize`, `pyrdown`, `sobel`/`scharr_deriv`, `threshold`, `min_max_idx`, `standalone_lucas_kanade_alg_u8` 등을 가로챕니다(`libkleidicv_hal.a` 심볼로 확인). 실제 안드로이드 결과와의 비교는 NDK 툴체인으로 SDK 정적 라이브러리를 링크한 테스트가 필요합니다(아래 7절 참고).
+### 5.3 공식 OpenCV 4.14.0 Android SDK (arm64-v8a, KleidiCV 26.03 + carotene, NDK r27c clang 18.0.3)
 
-### 5.3 성능 (x86-64, 1080p 8U, ms; OpenCV는 SIMD+IPP)
+SDK의 정적 라이브러리와 cvlite를 같은 NDK clang으로 정적 링크한 안드로이드 바이너리를 `qemu-aarch64`(cortex-a76 / max CPU 모델, 결과 동일)로 실행. 빌드: `tests/android_build.sh` (실기기에서도 `adb`로 그대로 실행 가능). 원시 결과: `docs/verification_android_sdk_arm64.txt`. **29,016 케이스 중 898건 불일치.**
+
+| 함수 | 케이스 | 비트 동일 | Android에서만 다른 이유 |
+|---|---:|---:|---|
+| Mat, clone, zeros/ones, convertTo, bitwise | 2,626 | 2,626 | — |
+| floodFill | 2,260 | 2,260 | — |
+| inv / LU / SVD / eigen, dft, phaseCorrelate | 1,500+ | 전부 | — |
+| goodFeaturesToTrack (좌표) | 81 | 81 | — |
+| findHomography inlier mask | 207 | 207 | (H는 ~1e-6 상대오차, FMA 패턴) |
+| GaussianBlur | 1,466 | 1,464 | KleidiCV `gaussian_blur`: 8U 11×11 σ=0 REPLICATE에서 ±1 |
+| resize | 4,982 | 4,313 | KleidiCV `resize`: **fx/fy를 지정하고 dsize가 반올림되는 경우(예: 83×57, fx=0.5) KleidiCV는 스케일을 크기 비(83/42)로 다시 계산** → 거의 모든 픽셀이 다름(최대 139). 짝수 크기는 동일. 일부 8U LINEAR ±1, 32F ×2 ~1.8e-7. 또한 Android SDK는 `resize` 16UC4 LINEAR에서 assertion 예외 |
+| calcOpticalFlowPyrLK | 49 | 2 | KleidiCV LK 트래커: 대부분 0.006–0.19 px, 드물게 다른 해로 수렴(수 px). 피라미드 생성(buildOpticalFlowPyramid)은 동일 |
+
+**결론**: 같은 OpenCV 4.14라도 **안드로이드(KleidiCV) 결과 ≠ x86/일반 OpenCV 결과**입니다(resize, LK, 일부 GaussianBlur). cvlite는 현재 OpenCV 일반 경로(= x86, 플랫폼 독립 의미)를 재현합니다. 안드로이드 OpenCV와 비트 동일하게 하려면 ARM 빌드에서 위 함수들을 KleidiCV 알고리즘으로 대체하는 모드가 필요합니다(KleidiCV는 Apache-2.0 오픈소스).
+
+### 5.4 성능 (x86-64, 1080p 8U, ms; OpenCV는 SIMD+IPP)
 
 | 함수 | OpenCV 1스레드 | cvlite 1스레드 | OpenCV 4스레드 | cvlite 4스레드 |
 |---|---:|---:|---:|---:|
@@ -150,7 +165,7 @@ cvlite는 SIMD 없이 스칼라 C++(일부 함수만 스레드 분할)이므로 
 ## 6. 알려진 차이 / 제한
 
 - **Intel IPP 경로(x86 전용)**: 위 5.1의 항목은 IPP가 비공개라 비트 재현 불가(오차 범위 명시). ARM/IPP 미사용 빌드에서는 해당 없음.
-- **ARM**: clang + carotene 구성에서 남은 차이는 (1) SIMD 인트린식을 에뮬레이션하는 일부 지점이 `-ffp-contract=on`에서 합쳐짐, (2) carotene 고유 구현(8U bilinear resize, WRAP 모폴로지), (3) KleidiCV 미검증. 
+- **ARM/Android**: (1) SIMD 인트린식을 에뮬레이션하는 일부 지점이 `-ffp-contract=on`에서 합쳐짐(Harris, 일부 Sobel/resize float, findHomography H의 1e-6 수준), (2) carotene 고유 구현(WRAP 모폴로지), (3) KleidiCV가 가로채는 resize/LK/GaussianBlur(5.3절).
 - **스레드 분할 의존성**: OpenCV GaussianBlur 등은 1MPix 초과 시 스레드 수에 따라 타일 경계가 정해지며 cvlite는 CPU affinity로 같은 값을 계산합니다. 앱에서 `cv::setNumThreads`를 바꿨다면 `CVLITE_NUM_THREADS`도 맞춰야 합니다.
 - 미구현: `findHomography`의 `RHO`, 3채널 초과 일부 경로, `Mat` 3차원 이상, `UMat`.
 - `solve(..., DECOMP_NORMAL)`은 최대 20 ULP 차이(일반 gemm 경로 미세 차이).
