@@ -10,6 +10,10 @@ endif()
 option(CVLITE_BUILD_TESTS "Build verification tests against a real OpenCV (needs OpenCV_DIR)" OFF)
 option(CVLITE_X86_FMA "x86-64: compile with -mfma so std::fma is a single instruction (needs an AVX2/FMA3 CPU)" ON)
 set(CVLITE_NAMESPACE "cv" CACHE STRING "C++ namespace of the library (default 'cv' = drop-in replacement)")
+# FP contraction must match how the reference OpenCV was compiled (see README "ARM"):
+#   off : x86 builds (OpenCV x86 binaries come from GCC/MSVC; cvlite models their FMA sites explicitly)
+#   on  : ARM/Android builds compiled with clang (NDK default), fusing a*b+c within one expression
+set(CVLITE_FP_CONTRACT "off" CACHE STRING "Floating-point contraction mode: off | on")
 
 file(GLOB CVLITE_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
 
@@ -18,7 +22,7 @@ function(cvlite_configure_target tgt ns)
   target_compile_definitions(${tgt} PUBLIC CVLITE_NAMESPACE=${ns})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # Bit-exactness: never let the compiler fuse a*b+c on its own (see private.hpp).
-    target_compile_options(${tgt} PRIVATE -ffp-contract=off -fno-fast-math -Wall -Wno-unused-function)
+    target_compile_options(${tgt} PRIVATE -ffp-contract=${CVLITE_FP_CONTRACT} -fno-fast-math -Wall -Wno-unused-function)
     if(CVLITE_X86_FMA AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
       target_compile_options(${tgt} PRIVATE -mfma)
     endif()
